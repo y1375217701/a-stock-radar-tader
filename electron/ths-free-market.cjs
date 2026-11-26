@@ -9,6 +9,7 @@
  *   实时快照  /v6/realhead/hs_{code}/last.js        JSONP，items 为字段编号 → 值
  *   日K线      /v6/line/hs_{code}/{00|01|02}/{year}.js  按年整年；00 不复权 / 01 前复权 / 02 后复权
  *   最近日K    /v6/line/hs_{code}/{adj}/last.js       只含最近约 140 根，作年文件失败时的兜底
+ *   五档盘口  /v2/fiverange/hs_{code}/last.js        JSONP，买一~买五、卖一~卖五（量单位为「股」）
  *
  * 2026-10-21 实测要点（写测试用的样本即来自这些响应的格式）：
  *   · realhead 的 `time` 是服务器出数时间（"2026-10-21 23:13:51 北京时间"），
@@ -140,6 +141,16 @@ function isTradingStatus(status) {
   return /交易|竞价|盘中/.test(text);
 }
 
+/** 仅根据源端明确给出的状态文本/字段判定是否停牌；状态缺失或未知时保持 null，绝不猜测 false。 */
+function parseSuspendedStatus(status) {
+  if (typeof status === "boolean") return status;
+  const text = String(status || "").trim();
+  if (!text) return null;
+  if (/^(?:suspended|delisted|halted)$/i.test(text) || /停牌|暂停交易|暂停上市/.test(text)) return true;
+  if (/^(?:trading|open|closed|normal)$/i.test(text) || /交易|竞价|盘中|闭市|收盘|休市|午间|午休|未开盘|盘后|正常|开市/.test(text)) return false;
+  return null;
+}
+
 function decimalsOf(text) {
   const value = String(text || "");
   const dot = value.indexOf(".");
@@ -211,6 +222,11 @@ function normalizeThsFreeQuote(security, items) {
     amplitude: num(items["526792"]),
     quoteAt: new Date(updatedMs).toISOString(),
     marketStatus: status,
+    ...(typeof items.suspended === "boolean"
+      ? { suspended: items.suspended }
+      : parseSuspendedStatus(items.tradeStatus ?? status) !== null
+        ? { suspended: parseSuspendedStatus(items.tradeStatus ?? status) }
+        : {}),
     lagSeconds,
     source: "ths_free",
     missingFields: missingQuoteFields(values)
@@ -228,6 +244,33 @@ async function thsFreeQuote(security, { signal } = {}) {
     return normalizeThsFreeQuote(security, { ...items, ...outer });
   }
   return normalizeThsFreeQuote(security, items);
+}
+
+/**
+ * 五档字段编号（2026-11-26 实测）：买一 24/25、买二 26/27、买三 28/29、买四 150/151、买五 154/155；
+ * 卖一 30/31、卖二 32/33、卖三 34/35、卖四 152/153、卖五 156/157。量是「股」，换算成「手」。
+ * 涨停封死时卖盘价为空、量为 0，这些档位不列出。
+ */
+const FIVE_RANGE_FIELDS = Object.freeze({
+  bids: [["24", "25"], ["26", "27"], ["28", "29"], ["150", "151"], ["154", "155"]],
+  asks: [["30", "31"], ["32", "33"], ["34", "35"], ["152", "153"], ["156", "157"]]
+});
+
+function parseThsFiveRange(items, unitsPerLot = 100) {
+  if (!items || typeof items !== "object") throw thsFreeError("同花顺五档未返回数据", "THS_FREE_EMPTY");
+  const side = pairs => pairs.map(([priceKey, volumeKey]) => {
+    const price = num(items[priceKey]);
+    const shares = num(items[volumeKey]);
+    return price > 0 && shares > 0 ? { price, volumeLots: shares / unitsPerLot } : null;
+  }).filter(Boolean);
+  return { bids: side(FIVE_RANGE_FIELDS.bids), asks: side(FIVE_RANGE_FIELDS.asks), preClose: num(items["6"]) };
+}
+
+async function thsFreeFiveRange(security, { signal } = {}) {
+  const target = resolveThsFreeSymbol(security);
+  if (!target) throw thsFreeError("同花顺五档只覆盖A股个股与可转债", "THS_FREE_UNSUPPORTED");
+  const payload = await readJsonp(`${THS_FREE_HOST}/v2/fiverange/${target.market}_${target.code}/last.js`, QUOTE_POLICY, signal);
+  return parseThsFiveRange(payload?.items, lotSize(security));
 }
 
 /** K线 data 串 → 行（丢弃当天只有收盘价的占位行）。 */
@@ -497,14 +540,22 @@ function parseThsTimeShare(payload, unitsPerLot = 100) {
     points.push({ time: `${cells[0].slice(0, 2)}:${cells[0].slice(2)}`, price, a, b, average });
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !points.length) return null;
-  // 识别：成交额/成交量 ≈ 价格（量为股）或 ≈ 价格×每手股数（量为手）。
+  // 识别：成交额/成交量 ≈ 价格（量为股/张）或 ≈ 价格×每手单位（量为手）。
+  // 不能靠 sa >= sb 猜测方向（价格 < 1 元的 ETF/低价股成交额小于股数）；
+  // 在两种列顺序 × 两种成交量单位共 4 个候选里选对数相对误差最小者。
   const sum = (key) => points.reduce((total, point) => total + (point[key] > 0 ? point[key] : 0), 0);
   const meanPrice = points.reduce((total, point) => total + point.price, 0) / points.length;
   const sa = sum("a"), sb = sum("b");
-  const amountFirst = sa >= sb; // 成交额总是远大于成交量
-  const amountTotal = amountFirst ? sa : sb, volumeTotal = amountFirst ? sb : sa;
-  const implied = volumeTotal > 0 ? amountTotal / volumeTotal / meanPrice : 1;
-  const sharesPerVolumeUnit = Math.abs(Math.log(implied / unitsPerLot)) < Math.abs(Math.log(implied)) ? unitsPerLot : 1;
+  const candidates = sa > 0 && sb > 0
+    ? [
+        { amountFirst: true, sharesPerVolumeUnit: 1, error: Math.abs(Math.log((sa / sb) / meanPrice)) },
+        { amountFirst: true, sharesPerVolumeUnit: unitsPerLot, error: Math.abs(Math.log((sa / sb) / (meanPrice * unitsPerLot))) },
+        { amountFirst: false, sharesPerVolumeUnit: 1, error: Math.abs(Math.log((sb / sa) / meanPrice)) },
+        { amountFirst: false, sharesPerVolumeUnit: unitsPerLot, error: Math.abs(Math.log((sb / sa) / (meanPrice * unitsPerLot))) }
+      ]
+    : [{ amountFirst: true, sharesPerVolumeUnit: 1, error: 0 }];
+  const best = candidates.reduce((acc, item) => (item.error < acc.error ? item : acc), candidates[0]);
+  const { amountFirst, sharesPerVolumeUnit } = best;
   const rows = points.map((point) => {
     const amount = amountFirst ? point.a : point.b, volume = amountFirst ? point.b : point.a;
     return { date: `${date} ${point.time}`, open: point.price, high: point.price, low: point.price, close: point.price,
@@ -558,6 +609,8 @@ module.exports = {
   isTradingStatus,
   normalizeThsFreeQuote,
   thsFreeQuote,
+  thsFreeFiveRange,
+  parseThsFiveRange,
   parseThsLineData,
   mergeQuoteIntoDailyRows,
   withDerivedFields,

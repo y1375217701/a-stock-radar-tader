@@ -523,3 +523,72 @@ test("prepareSingleBacktestRequest injects external factor snapshots and filters
   assert.deepEqual(prepared.options.externalFactorSnapshots, { "2026-11-17": { phase: "主升" } });
   assert.deepEqual(prepared.runtimeInput, { requestId: "req-1", timeoutMs: 9000 });
 });
+
+test("entry-bar corporate action is rejected as corporate_action_on_entry without consuming cash/slot or freezing valuation", () => {
+  const splitOnEntry = history([10, 5, 5.2, 5.4, 5.5, 5.6]).map((row, idx) =>
+    idx === 1 ? { ...row, open: 5, high: 5.1, low: 4.9, close: 5, changePct: 0 } : row
+  );
+  const cleanPeer = history([10, 10, 11, 11, 11, 11]);
+  const result = simulateStrategyPortfolio(
+    [
+      sample("600001", { sampleId: "entry-split", priority: 100, netReturn: -50 }),
+      sample("600002", { sampleId: "clean-peer", priority: 50, netReturn: 10 })
+    ],
+    { "600001": splitOnEntry, "600002": cleanPeer },
+    benchmark(),
+    { startingCapital: 1000, maxPositions: 1, lotSize: 1 }
+  );
+
+  assert.equal(result.holdings.length, 0, "entry-bar corporate action must never open a permanently frozen holding");
+  assert.equal(result.metrics.valuationComplete, true);
+  assert.equal(result.rejections.length, 1);
+  assert.equal(result.rejections[0].sampleId, "entry-split");
+  assert.equal(result.rejections[0].reason, "corporate_action_on_entry");
+  assert.equal(result.trades.length, 1, "the free slot and full cash must remain available to the clean peer");
+  assert.equal(result.trades[0].sampleId, "clean-peer");
+  assert.equal(result.metrics.endingCapital, 1100);
+});
+
+test("L-8: compareSignals has no post-settlement exitDate lookahead and out-of-range pre-rejected signals are recorded in rejections", () => {
+  // 1) Two identical-priority same-day signals on same stock/strategy with different sampleIds:
+  // swapping their exitDates must NOT change which signal wins the single slot.
+  const runPair = (exitA, exitB) => simulateStrategyPortfolio(
+    [
+      sample("600001", { sampleId: "sig-A", priority: 50, exitDate: exitA }),
+      sample("600001", { sampleId: "sig-B", priority: 50, exitDate: exitB })
+    ],
+    { "600001": history([10, 10, 10.5, 11, 11.2, 11.5]) },
+    benchmark(),
+    { startingCapital: 1000, maxPositions: 1, lotSize: 1 }
+  );
+  const normalOrder = runPair(DATES[3], DATES[4]);
+  const swappedExits = runPair(DATES[5], DATES[2]);
+  assert.equal(normalOrder.trades[0].sampleId, "sig-A");
+  assert.equal(swappedExits.trades[0].sampleId, "sig-A", "exitDate must never alter entry-day signal ordering");
+
+  // 2) Pre-rejected signal (e.g., suspended/zero volume on entry) whose entryDate is outside benchmark window
+  // must be recorded in rejections rather than silently dropped.
+  const bench = benchmark(DATES.slice(0, 4));
+  const stockRows = [
+    ...history([10, 10, 10, 10], DATES.slice(0, 4)),
+    { date: DATES[4], open: 10, high: 10, low: 10, close: 10, volume: 0, amount: 0 },
+    { date: DATES[5], open: 10, high: 10.2, low: 9.8, close: 10, volume: 1000, amount: 100000 }
+  ];
+  const outOfRangeRejected = simulateStrategyPortfolio(
+    [
+      sample("600001", {
+        sampleId: "out-of-window-pre-rejected",
+        signalDate: DATES[3],
+        entryDate: DATES[4],
+        exitDate: DATES[5]
+      })
+    ],
+    { "600001": stockRows },
+    bench,
+    { startingCapital: 1000, maxPositions: 1, lotSize: 1 }
+  );
+  assert.equal(outOfRangeRejected.trades.length, 0);
+  assert.equal(outOfRangeRejected.rejections.length, 1, "out-of-range pre-rejected signal must not be silently dropped");
+  assert.equal(outOfRangeRejected.rejections[0].sampleId, "out-of-window-pre-rejected");
+  assert.equal(outOfRangeRejected.rejections[0].reason, "suspended_or_no_liquidity");
+});

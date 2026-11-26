@@ -22,7 +22,9 @@ import {
   X
 } from "lucide-react";
 import { PageHeading, PanelTitle, Fact } from "../../components/terminal/TerminalPrimitives";
+import { ConfirmDialog, type ConfirmDialogRequest } from "../../components/terminal/ConfirmDialog";
 import StockMonitorEditor from "../../components/StockMonitorEditor";
+import { emitAppToast } from "../cockpit/cockpitAdd";
 import QuickPlanModal, { usePlannedCodes, type QuickPlanTarget } from "../../components/QuickPlanModal";
 import StockRowActions from "../../components/StockRowActions";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
@@ -272,6 +274,7 @@ export function HoldingsView({
   const [editingMonitorCode, setEditingMonitorCode] = useState<string | null>(null);
   const [holdingSort, setHoldingSort] = useState<{ key: "marketValue" | "profit" | "profitPercent"; dir: "desc" | "asc" } | null>(null);
   const [tradeRecords, setTradeRecords] = useState<HoldingTradeRecord[]>(() => loadHoldingTrades());
+  const [clearTradesConfirm, setClearTradesConfirm] = useState<ConfirmDialogRequest | null>(null);
   const [quotes, setQuotes] = useState<Record<string, { quote: Record<string, unknown> | null; updatedAt: string; failed: boolean }>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -433,9 +436,14 @@ export function HoldingsView({
       const security = choices.find((item) => item.code === normalizedCode);
       if (!security) throw new Error("未找到该证券，请确认代码后重试");
       const timestamp = new Date().toISOString();
+      const existingSellable =
+        typeof existing?.sellableShares === "number" && Number.isFinite(existing.sellableShares)
+          ? Math.max(0, Math.min(Math.floor(existing.sellableShares), normalizedShares))
+          : undefined;
       const nextItem: HoldingItem = {
         ...security,
         shares: normalizedShares,
+        ...(existingSellable !== undefined ? { sellableShares: existingSellable } : {}),
         costPrice: normalizedCost,
         note: note.trim().slice(0, 160),
         createdAt: existing?.createdAt || timestamp,
@@ -444,9 +452,18 @@ export function HoldingsView({
       if (!await onSave(current => {
         const currentItem = current.find(item => item.code === normalizedCode);
         if (existing && !currentItem) return current;
-        return [...current.filter(item => item.code !== normalizedCode), {
-          ...nextItem, createdAt: currentItem?.createdAt || nextItem.createdAt
-        }].sort((left, right) => left.code.localeCompare(right.code));
+        const preservedSellable =
+          typeof currentItem?.sellableShares === "number" && Number.isFinite(currentItem.sellableShares)
+            ? Math.max(0, Math.min(Math.floor(currentItem.sellableShares), normalizedShares))
+            : undefined;
+        const mergedItem: HoldingItem = {
+          ...nextItem,
+          createdAt: currentItem?.createdAt || nextItem.createdAt
+        };
+        if (preservedSellable !== undefined) mergedItem.sellableShares = preservedSellable;
+        else delete mergedItem.sellableShares;
+        return [...current.filter(item => item.code !== normalizedCode), mergedItem]
+          .sort((left, right) => left.code.localeCompare(right.code));
       })) return;
       if (holdingEditRevision.current !== submittedRevision) return;
       setCode("");
@@ -1049,10 +1066,10 @@ export function HoldingsView({
                 type="button"
                 className="secondary-btn"
                 onClick={() => {
-                  if (monitors?.ackAlert) {
-                    holdingAlerts.forEach(alert => monitors.ackAlert(alert.id));
+                  if (monitors?.clearAlerts) {
+                    monitors.clearAlerts([...holdingCodeSet]);
                   } else {
-                    monitors?.clearAlerts?.();
+                    holdingAlerts.forEach(alert => monitors?.ackAlert?.(alert.id));
                   }
                 }}
               >
@@ -1133,8 +1150,13 @@ export function HoldingsView({
                 type="button"
                 className="secondary-btn"
                 onClick={() => {
-                  clearHoldingTrades();
-                  setTradeRecords([]);
+                  setClearTradesConfirm({
+                    title: "清空实盘成交流水",
+                    message: "将永久删除本机保存的全部实盘成交流水与累计已实现盈亏统计，且无法撤销。",
+                    details: ["当前持仓数量和成本不会受影响，仅清空历史成交归档记录。"],
+                    confirmLabel: "清空记录",
+                    tone: "danger"
+                  });
                 }}
               >
                 <Trash2 size={14} />清空成交流水
@@ -1173,6 +1195,19 @@ export function HoldingsView({
       </details>
       </>
       )}
+      <ConfirmDialog
+        request={clearTradesConfirm}
+        onResolve={(confirmed) => {
+          setClearTradesConfirm(null);
+          if (!confirmed) return;
+          if (!clearHoldingTrades()) {
+            emitAppToast("清空成交流水失败，本机存储写入受限，已保留原有记录");
+            return;
+          }
+          setTradeRecords([]);
+          emitAppToast("已清空实盘成交流水");
+        }}
+      />
     </div>
   );
 }

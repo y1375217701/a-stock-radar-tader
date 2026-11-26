@@ -26,6 +26,24 @@ const MIN_PASSWORD_LENGTH = 8;
 
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const fail = (code, message) => Object.assign(new Error(message), { code });
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_WAIT_BUFFER = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function renameWithRetrySync(fsApi, sourcePath, targetPath, maxRetries = 3) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fsApi.renameSync(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      if (!RETRYABLE_RENAME_CODES.has(error?.code) || attempt >= maxRetries) {
+        throw error;
+      }
+      if (RENAME_WAIT_BUFFER && typeof globalThis.Atomics?.wait === "function") {
+        try { globalThis.Atomics.wait(RENAME_WAIT_BUFFER, 0, 0, (attempt + 1) * 10); } catch { /* ignore */ }
+      }
+    }
+  }
+}
 
 function deriveKeyAsync(password, salt) {
   return new Promise((resolve, reject) => {
@@ -196,7 +214,16 @@ function suggestFolders({ home = os.homedir(), platform = process.platform, exis
 /**
  * 备份服务：readStore/writeStore 读写 userData 里的 JSON（带校验），config 记文件夹、自动备份开关、密码（已加密）。
  */
-function createBackupService({ readStore, writeStore, validateStore, removeStore, readConfig, writeConfig, encryptSecret, decryptSecret, appVersion, getStorageSummary, localMirror = null, now = Date.now, fsApi = fs }) {
+function createBackupService({ readStore, writeStore, validateStore, removeStore, readConfig, writeConfig, encryptSecret, decryptSecret, appVersion, getStorageSummary, localMirror = null, isSecretLocked = () => false, now = Date.now, fsApi = fs }) {
+  const MIRROR_KEY_RE = /^[a-zA-Z0-9:._-]{1,128}$/;
+  const secretLocked = () => Boolean(typeof isSecretLocked === "function" && isSecretLocked());
+  const lockedError = () => fail("SECRET_STORAGE_LOCKED", "密钥库已锁定，请先输入主密码解锁");
+  const resolveSavedPassword = (current, explicitPassword) => {
+    if (explicitPassword) return explicitPassword;
+    if (!current.password) return "";
+    if (secretLocked()) throw lockedError();
+    return decryptSecret(current.password);
+  };
   const config = () => {
     const value = readConfig();
     return { folder: "", auto: true, keep: DEFAULT_KEEP, lastBackupAt: "", lastError: "", password: "", ...(isRecord(value) ? value : {}) };
@@ -220,6 +247,7 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
     return items;
   };
   const safeFile = (folder, name) => {
+    if (!folder) throw fail("BACKUP_FOLDER", "还没有选择备份文件夹");
     if (!FILE_PATTERN.test(String(name || ""))) throw fail("BACKUP_INVALID", "备份文件名不对");
     return path.join(folder, name);
   };
@@ -293,8 +321,10 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
 
   async function prepareRestore(name, password) {
     const current = config();
+    if (!current.folder) throw fail("BACKUP_FOLDER", "还没有选择备份文件夹");
     const file = safeFile(current.folder, name);
-    const backup = await decodeBackup(readBackupFile(file), password || (current.password ? decryptSecret(current.password) : ""));
+    const text = readBackupFile(file);
+    const backup = await decodeBackup(text, resolveSavedPassword(current, password));
     planStores(backup);
     const local = Object.fromEntries(Object.entries(backup.local).filter(([key, value]) => isAppLocalKey(key) && typeof value === "string"));
     return { ...backup, local };
@@ -302,7 +332,19 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
 
   function syncLocalMirror(local) {
     if (!localMirror) return;
-    const keys = localMirror.keys().filter(isAppLocalKey);
+    const nextLocal = isRecord(local) ? local : {};
+    const existingKeys = localMirror.keys().filter(isAppLocalKey);
+    const incomingKeys = Object.keys(nextLocal).filter(
+      key => isAppLocalKey(key) && typeof nextLocal[key] === "string" && MIRROR_KEY_RE.test(key)
+    );
+    const incomingSet = new Set(incomingKeys);
+    const entriesToSet = incomingKeys.map(key => [key, nextLocal[key]]);
+    const keysToRemove = existingKeys.filter(key => !incomingSet.has(key));
+    if (typeof localMirror.replaceKeys === "function") {
+      localMirror.replaceKeys(entriesToSet, keysToRemove);
+      return;
+    }
+    const keys = [...new Set([...existingKeys, ...incomingKeys])];
     const previous = keys.map(key => [key, localMirror.get(key)]);
     const restore = () => {
       for (const [key, value] of previous) {
@@ -311,7 +353,7 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
     };
     try {
       for (const key of keys) {
-        if (typeof local[key] === "string") localMirror.set(key, local[key]);
+        if (typeof nextLocal[key] === "string" && MIRROR_KEY_RE.test(key)) localMirror.set(key, nextLocal[key]);
         else localMirror.remove(key);
       }
     } catch (error) {
@@ -358,6 +400,9 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
       if (typeof patch?.auto === "boolean") next.auto = patch.auto;
       if (Number.isFinite(Number(patch?.keep)) && patch?.keep !== undefined) next.keep = Math.max(3, Math.min(365, Math.floor(Number(patch.keep))));
       if (typeof patch?.password === "string") {
+        if (current.password && patch.password === "" && secretLocked()) {
+          throw lockedError();
+        }
         if (patch.password.length > 0 && patch.password.length < MIN_PASSWORD_LENGTH) {
           throw fail("BACKUP_PASSWORD_SHORT", "备份加密密码至少需要 8 位字符");
         }
@@ -371,13 +416,32 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
     async run(local, { reason = "manual" } = {}) {
       const current = config();
       if (!current.folder) throw fail("BACKUP_FOLDER", "还没有选择备份文件夹");
+      if (current.password && secretLocked()) throw lockedError();
       try {
         fsApi.mkdirSync(current.folder, { recursive: true });
         const stores = {};
         for (const name of BACKUP_STORES) stores[name] = readStore(name);
-        const backup = buildBackup({ stores, local, appVersion, now: now() });
+        const mergedLocal = {};
+        if (localMirror) {
+          try {
+            for (const key of localMirror.keys()) {
+              if (!isAppLocalKey(key)) continue;
+              const value = localMirror.get(key);
+              if (typeof value === "string") mergedLocal[key] = value;
+            }
+          } catch {
+            // 读取 SQLite 镜像失败时降级使用渲染进程传入的 local，不阻塞备份
+          }
+        }
+        if (isRecord(local)) {
+          for (const [key, value] of Object.entries(local)) {
+            if (typeof value === "string") mergedLocal[key] = value;
+          }
+        }
+        const backup = buildBackup({ stores, local: mergedLocal, appVersion, now: now() });
         let password = "";
         if (current.password) {
+          if (secretLocked()) throw lockedError();
           password = decryptSecret(current.password);
           if (!password) throw fail("BACKUP_PASSWORD_UNREADABLE", "无法读取已保存的备份密码，请重新设置备份密码后再试");
         }
@@ -388,7 +452,7 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
         const temp = path.join(current.folder, `.${name}.${process.pid}.${crypto.randomUUID()}.part`);
         try {
           fsApi.writeFileSync(temp, content, { mode: 0o600, flag: "wx" });
-          fsApi.renameSync(temp, file);
+          renameWithRetrySync(fsApi, temp, file);
         } finally {
           try {
             if (!fsApi.existsSync || fsApi.existsSync(temp)) fsApi.unlinkSync?.(temp);
@@ -401,10 +465,12 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
         writeConfig({ ...current, lastBackupAt: new Date(now()).toISOString(), lastError: "" });
         return { name, size: Buffer.byteLength(content), reason, status: status() };
       } catch (error) {
-        try {
-          writeConfig({ ...current, lastError: String(error?.message || error).slice(0, 200) });
-        } catch {
-          // 写配置失败不能覆盖原始备份错误
+        if (error?.code !== "SECRET_STORAGE_LOCKED") {
+          try {
+            writeConfig({ ...current, lastError: String(error?.message || error).slice(0, 200) });
+          } catch {
+            // 写配置失败不能覆盖原始备份错误
+          }
         }
         throw error;
       }
@@ -412,9 +478,10 @@ function createBackupService({ readStore, writeStore, validateStore, removeStore
     /** 读出备份内容（不写入），用于恢复前预览。 */
     async inspect(name, password) {
       const current = config();
+      if (!current.folder) throw fail("BACKUP_FOLDER", "还没有选择备份文件夹");
       const file = safeFile(current.folder, name);
       const text = readBackupFile(file);
-      const backup = await decodeBackup(text, password || (current.password ? decryptSecret(current.password) : ""));
+      const backup = await decodeBackup(text, resolveSavedPassword(current, password));
       return { createdAt: backup.createdAt, appVersion: backup.appVersion, stores: Object.keys(backup.stores), localKeys: Object.keys(backup.local).length };
     },
     prepareRestore,

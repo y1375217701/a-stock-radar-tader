@@ -59,12 +59,16 @@ test("a profitable sell folded into cost counts as a win and is reported separat
   assert.equal(summary.cumulativeDilutedPnl, 1000);
 });
 
-test("clearing the ledger also clears the archived totals", () => {
+test("clearing the ledger also clears the archived totals and returns persistence status", () => {
   const storage = memory();
   for (let i = 0; i < L.MAX_HOLDING_TRADES + 2; i += 1) L.appendHoldingTradeRecord(sell(i, 1), storage);
-  L.clearHoldingTrades(storage);
+  assert.equal(L.clearHoldingTrades(storage), true);
   const ledger = L.loadHoldingTradeLedger(storage);
   assert.equal(L.summarizeHoldingTrades(ledger.records, ledger.archived).totalCount, 0);
+
+  const failing = { setItem() { throw new Error("QuotaExceededError"); } };
+  assert.equal(L.clearHoldingTrades(failing), false);
+  assert.equal(L.clearHoldingTrades(null), false);
 });
 
 test("clampHoldingCostPrice rounds to 3 decimals and enforces the 0.001 RMB floor across all callers", () => {
@@ -72,4 +76,19 @@ test("clampHoldingCostPrice rounds to 3 decimals and enforces the 0.001 RMB floo
   assert.equal(L.clampHoldingCostPrice(0), 0.001);
   assert.equal(L.clampHoldingCostPrice(-8.5), 0.001);
   assert.equal(L.clampHoldingCostPrice(Number.NaN), 0.001);
+});
+
+test("mergeImportedHoldings clamps previous sellableShares to imported shares when availableShares is absent", () => {
+  const existing = [
+    { ...holding(), code: "600519", shares: 1000, sellableShares: 800 },
+    { ...holding(), code: "000001", shares: 500 }
+  ];
+  const entries = [
+    { code: "600519", name: "贵州茅台", shares: 400, costPrice: 1500, note: "" },
+    { code: "000001", name: "平安银行", shares: 600, costPrice: 10, note: "" }
+  ];
+  const merged = L.mergeImportedHoldings(existing, entries);
+  const byCode = new Map(merged.map(item => [item.code, item]));
+  assert.equal(byCode.get("600519").sellableShares, 400);
+  assert.equal(byCode.get("000001").sellableShares, undefined);
 });

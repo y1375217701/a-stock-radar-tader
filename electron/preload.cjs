@@ -31,6 +31,21 @@ contextBridge.exposeInMainWorld("stockApi", {
   resetMarketSourceHealth: () => invoke("market:source-reset"),
   getConvertibleBonds: (options = {}) => invoke("bond:list", options),
   getEtfMarket: (options = {}) => invoke("etf:list", options),
+  getIndexBoard: (options = {}) => invoke("market:index-board", options),
+  subscribeIndexStream: (options = {}) => invoke("market:index-stream", options),
+  subscribeLimitSeals: (input = {}) => invoke("market:seal-stream", input),
+  onLimitSealTick: (listener) => {
+    if (typeof listener !== "function") return () => {};
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on("market:seal-tick", handler);
+    return () => ipcRenderer.removeListener("market:seal-tick", handler);
+  },
+  onIndexTick: (listener) => {
+    if (typeof listener !== "function") return () => {};
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on("market:index-tick", handler);
+    return () => ipcRenderer.removeListener("market:index-tick", handler);
+  },
   getBatchQuotes: (securities) => invoke("market:batch-quotes", securities),
   getLimitEcology: (options = {}) => invoke("market:limit-ecology", options),
   ai: {
@@ -98,6 +113,7 @@ contextBridge.exposeInMainWorld("stockApi", {
   getPreviousLimitUpFailedBoardSnapshot: (options = {}) =>
     invoke("market:previous-limit-up-failed-boards", options),
   scanStrategySignals: (options = {}) => invoke("strategy:scan", options),
+  getStrategyLeaderboard: (options = {}) => invoke("strategy:leaderboard", options),
   cancelServiceJob: (requestId) => invoke("service:cancel", requestId),
   getStrategyDefinitions: () => invoke("strategy:definitions"),
   listCustomStrategies: () => invoke("strategy:custom:list"),

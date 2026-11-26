@@ -137,6 +137,9 @@ test("recognizes daily-bars-only profiles, rejects empty sibling roots, and vali
     assert.equal(isAppDataFileName("settings.json"), true);
     assert.equal(isAppDataFileName("settings.last-good.json"), true);
     assert.equal(isAppDataFileName("local-secret.key"), true);
+    assert.equal(isAppDataFileName("radar-store.sqlite"), true);
+    assert.equal(isAppDataFileName("radar-store.sqlite-wal"), true);
+    assert.equal(isAppDataFileName("radar-store.sqlite-shm"), true);
     assert.equal(isAppDataFileName("Preferences"), false);
     assert.equal(isAppDataDirName("daily-bars"), true);
     assert.equal(isAppDataDirName("Cache"), false);
@@ -149,6 +152,58 @@ test("recognizes daily-bars-only profiles, rejects empty sibling roots, and vali
     assert.equal(migrated.migrated, true);
     assert.equal(migrated.copiedDirs.length, 1);
     assert.equal(fs.existsSync(path.join(emptyTarget, "daily-bars", "600000.json")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("migrates radar-store.sqlite together with -wal and -shm sidecar files and tracks wal mtime recency", () => {
+  const { createLocalKvStore } = require("./local-kv-sqlite.cjs");
+  const root = mkTempRoot("sqlite");
+  try {
+    const legacyDir = path.join(root, "a-stock-monitor");
+    const targetDir = path.join(root, "a-stock-trend-radar");
+
+    const kv = createLocalKvStore({ userDataDir: legacyDir });
+    kv.set("a-stock-radar:notes:v1", JSON.stringify({ notes: [{ id: "n1" }] }));
+    kv.close();
+    // Simulate uncheckpointed WAL/SHM sidecar files (e.g. after crash/kill) and confirm migration copies them too
+    write(path.join(legacyDir, "radar-store.sqlite-wal"), "wal-bytes");
+    write(path.join(legacyDir, "radar-store.sqlite-shm"), "shm-bytes");
+
+    assert.equal(hasAppUserData(legacyDir), true);
+    const result = migrateLegacyUserData({ userDataDir: targetDir });
+    assert.equal(result.migrated, true);
+    assert.ok(result.copiedFiles.includes("radar-store.sqlite"));
+    assert.ok(result.copiedFiles.includes("radar-store.sqlite-wal"));
+    assert.ok(result.copiedFiles.includes("radar-store.sqlite-shm"));
+    assert.equal(fs.existsSync(path.join(targetDir, "radar-store.sqlite")), true);
+    assert.equal(fs.existsSync(path.join(targetDir, "radar-store.sqlite-wal")), true);
+    assert.equal(fs.existsSync(path.join(targetDir, "radar-store.sqlite-shm")), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(path.join(targetDir, "radar-store.sqlite")).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(targetDir, "radar-store.sqlite-wal")).mode & 0o777, 0o600);
+    }
+
+    // Verify radar-store.sqlite-wal mtime determines the most recent legacy profile
+    const walRoot = mkTempRoot("sqlite-wal-recency");
+    try {
+      const older = path.join(walRoot, "a-stock-monitor");
+      const newerWal = path.join(walRoot, "a-stock-trend-radar");
+      const target = path.join(walRoot, "A股雷达");
+      write(path.join(older, "settings.json"), JSON.stringify({ marker: "older" }));
+      write(path.join(newerWal, "settings.json"), JSON.stringify({ marker: "newer-via-wal" }));
+      write(path.join(newerWal, "radar-store.sqlite-wal"), "fresh-wal-frame");
+      const past = new Date(Date.now() - 86_400_000);
+      const olderTime = new Date(Date.now() - 43_200_000);
+      fs.utimesSync(path.join(newerWal, "settings.json"), past, past);
+      fs.utimesSync(path.join(older, "settings.json"), olderTime, olderTime);
+      const migrated = migrateLegacyUserData({ userDataDir: target });
+      assert.equal(migrated.migrated, true);
+      assert.equal(migrated.sourceName, "a-stock-trend-radar");
+    } finally {
+      fs.rmSync(walRoot, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -69,7 +69,9 @@ export function useNotes() {
     } catch {
       localHasNotes = false;
     }
-    void hydrateFromNativeKv(NOTES_KEY, isStore).then(hydrated => {
+    void hydrateFromNativeKv(NOTES_KEY, isStore, undefined, {
+      isEmpty: value => !Array.isArray(value.notes) || value.notes.length === 0
+    }).then(hydrated => {
       if (!active || !mountedRef.current || hasMutatedRef.current || localHasNotes || !hydrated) return;
       const normalized = normalizeNotes(hydrated);
       if (!normalized.notes.length) return;
@@ -87,7 +89,7 @@ export function useNotes() {
     setStore(next);
     const ok = saveSafeLocalJson(NOTES_KEY, next, isStore);
     setSaveError(!ok);
-    if (ok) mirrorToNativeKv(NOTES_KEY, JSON.stringify(next));
+    if (ok || next.notes.length === 0) mirrorToNativeKv(NOTES_KEY, JSON.stringify(next));
   }, []);
   const patchNote = useCallback((id: string, patch: (note: Note) => Note) => commit(current => ({ ...current, notes: current.notes.map(note => note.id === id ? patch(note) : note) })), [commit]);
 
@@ -119,10 +121,10 @@ export function useNotes() {
           throw reason;
         });
       if (!mountedRef.current) return;
-      patchNote(id, item => ({ ...item, ai: { ...item.ai!, conversationId: started.conversationId, runId: started.runId } }));
+      patchNote(id, item => item.ai ? { ...item, ai: { ...item.ai, conversationId: started.conversationId, runId: started.runId } } : item);
     } catch (reason) {
       if (!mountedRef.current) return;
-      patchNote(id, item => ({ ...item, ai: { ...item.ai!, status: "error", answer: errorText(reason) || "AI 分析没能开始", runId: null } }));
+      patchNote(id, item => item.ai ? { ...item, ai: { ...item.ai, status: "error", answer: errorText(reason) || "AI 分析没能开始", runId: null } } : item);
     }
   }, [patchNote]);
 
@@ -188,6 +190,7 @@ export function useNotes() {
 
   const syncingIntervals = useRef(false);
   const intervalsDirty = useRef(false);
+  const lastSyncedIntervalsKey = useRef<string | null>(null);
   const syncIntervals = useCallback(async () => {
     const api = window.stockApi?.syncNoteIntervals;
     if (!api || !mountedRef.current) return;
@@ -202,7 +205,10 @@ export function useNotes() {
           if (note.done || note.repeat !== "interval" || !note.remindAt || !note.intervalMinutes) return [];
           return [{ id: note.id, text: brief(note.text, 80), at: Date.parse(note.remindAt), intervalMinutes: note.intervalMinutes }];
         });
+        const payloadKey = JSON.stringify({ items, systemNotify });
+        if (items.length === 0 && lastSyncedIntervalsKey.current === payloadKey) continue;
         const hits = await api({ items, systemNotify });
+        lastSyncedIntervalsKey.current = payloadKey;
         if (!mountedRef.current || !hits.length) continue;
         const expected = new Map(items.map(item => [item.id, item.intervalMinutes]));
         const matches = new Map(hits.map(hit => [hit.id, hit]));

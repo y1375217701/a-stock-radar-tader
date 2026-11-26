@@ -25,8 +25,9 @@ import { archiveTrendPlan, expireStaleTrendPlans, readTrendPlans, PLAN_COCKPIT_T
 import QuickPlanModal, { type QuickPlanTarget } from "../../components/QuickPlanModal";
 import type { WorkspaceView } from "../../workspaceView";
 import type { CopilotAlertItem, MarketSessionPhase } from "../../copilotBriefing";
-import { inferSecid } from "../../domain/securityIdentifiers";
+import { inferAssetType, inferSecid } from "../../domain/securityIdentifiers";
 import { startVisibleInterval } from "../../visiblePolling";
+import { newsTimeText } from "../../dateUtils";
 import type { NotesApi } from "../notes/useNotes";
 import type { TAssistantApi } from "../t-assistant/useTAssistant";
 import type { StockMonitorAlert } from "../../useStockMonitors";
@@ -46,6 +47,8 @@ import {
   type MorningPriorityItem
 } from "./cockpitModel";
 import MarketPulseCard from "./MarketPulseCard";
+import IndexBoard from "./IndexBoard";
+import { applyIndexTick, type IndexBoardSnapshot } from "./indexBoardModel";
 import { canOpenAgent, openAgentForMarket } from "../ai-agent/agentModel";
 
 const MODE_META: Record<CockpitSessionMode, { label: string; badge: string; focus: string }> = {
@@ -207,13 +210,21 @@ export default function TodayCockpitView({
   const [newsItems, setNewsItems] = useState<NewsEntry[]>([]);
   const [liveQuotes, setLiveQuotes] = useState<Record<string, CockpitQuote>>({});
   const [refreshing, setRefreshing] = useState(false);
+  const [pulseLoading, setPulseLoading] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState("");
   const generation = useRef(0);
+  const manualRefreshInFlight = useRef(false);
   const [marketPulse, setMarketPulse] = useState<MarketPulse | null>(null);
   const [pulseState, setPulseState] = useState<"loading" | "ready" | "error">("loading");
   const pulseSeqRef = useRef(0);
   const pulseLastOkRef = useRef(0);
   const pulseLastTryRef = useRef(0);
+  const [indexBoard, setIndexBoard] = useState<IndexBoardSnapshot | null>(null);
+  const [indexBoardState, setIndexBoardState] = useState<"loading" | "ready" | "error">("loading");
+  const indexSeqRef = useRef(0);
+  const [indexTickAt, setIndexTickAt] = useState(0);
+  const indexTickRef = useRef(0);
+  const indexFullRef = useRef(0);
 
   const activePlans = useMemo(() => plans.filter(item => !item.archivedAt), [plans]);
   const planByCode = useMemo(() => new Map(activePlans.map(plan => [plan.candidate.security.code, plan])), [activePlans]);
@@ -236,6 +247,14 @@ export default function TodayCockpitView({
       <button type="button" className="table-action" onClick={() => adjustPlan(plan)} aria-label={`调整 ${sec.name} 的买点与止损`}>调整</button>
       <button type="button" className="table-action" onClick={() => removePlan(plan)} aria-label={`把 ${sec.name} 移出今日驾驶舱`}><X size={11} />移出</button>
     </span>;
+  };
+  /** 盘中哨兵表里给观察计划补一个当前状态标签：破止损、在买点区、已高于买点。 */
+  const planStatusChip = (code: string) => {
+    const row = planStatusByCode.get(code);
+    if (!row || row.status === "pending" || row.status === "below-band") return null;
+    const tone = row.status === "stop-hit" ? "danger" : row.status === "in-band" ? "good" : "muted";
+    const label = row.status === "stop-hit" ? "已破止损" : row.status === "in-band" ? "在买点区" : "高于买点";
+    return <span className={`cockpit-chip ${tone}`} title={row.detail}>{label}</span>;
   };
   const planChip = (code: string) => {
     const plan = planByCode.get(code);
@@ -278,7 +297,9 @@ export default function TodayCockpitView({
   };
 
   const refreshCockpit = useCallback(async (withQuotes = true, manual = false) => {
+    if (!manual && manualRefreshInFlight.current) return;
     const requestId = ++generation.current;
+    if (manual) manualRefreshInFlight.current = true;
     const ctx = refreshContextRef.current;
     const currentCodes = new Set<string>(ctx.sentinelCodes);
     setRefreshing(true);
@@ -354,7 +375,7 @@ export default function TodayCockpitView({
           const settled = await Promise.allSettled(
             toFetch.map(code => {
               const secid = inferSecid(code);
-              return api.getQuoteSnapshot({ code, secid, name: code });
+              return api.getQuoteSnapshot({ code, secid, name: code, assetType: inferAssetType(code) });
             })
           );
           if (generation.current !== requestId) return;
@@ -369,7 +390,10 @@ export default function TodayCockpitView({
       }
       setLastRefreshedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }));
     } finally {
-      if (generation.current === requestId) setRefreshing(false);
+      if (generation.current === requestId) {
+        manualRefreshInFlight.current = false;
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -381,6 +405,7 @@ export default function TodayCockpitView({
     }
     const seq = ++pulseSeqRef.current;
     pulseLastTryRef.current = Date.now();
+    setPulseLoading(true);
     try {
       const review = await api.getProfessionalReview({ refresh });
       if (pulseSeqRef.current !== seq) return;
@@ -392,8 +417,62 @@ export default function TodayCockpitView({
       setPulseState(next ? "ready" : "error");
     } catch {
       if (pulseSeqRef.current === seq) setPulseState("error");
+    } finally {
+      if (pulseSeqRef.current === seq) setPulseLoading(false);
     }
   }, []);
+
+  // 指数条：先读一次完整快照（含分时）；盘中再订阅主进程的实时推送，行情一变立刻合并进来。
+  // 推送 8 秒没动静就退回每 2 秒读一次快照；分时每 60 秒整体刷新一次。休市时只在打开和手动同步时读。
+  const loadIndexBoard = useCallback(async (refresh = false) => {
+    const api = typeof window !== "undefined" ? window.stockApi : undefined;
+    if (typeof api?.getIndexBoard !== "function") { setIndexBoardState("error"); return; }
+    const seq = ++indexSeqRef.current;
+    try {
+      const next = await api.getIndexBoard({ forceRefresh: refresh });
+      if (indexSeqRef.current !== seq) return;
+      if (next && Array.isArray(next.indices)) { indexFullRef.current = Date.now(); setIndexBoard(next); setIndexBoardState("ready"); }
+      else setIndexBoardState("error");
+    } catch {
+      if (indexSeqRef.current === seq) setIndexBoardState("error");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadIndexBoard(false);
+    return () => { indexSeqRef.current += 1; };
+  }, [loadIndexBoard]);
+
+  useEffect(() => {
+    if (!live) return;
+    const api = typeof window !== "undefined" ? window.stockApi : undefined;
+    const canStream = typeof api?.subscribeIndexStream === "function" && typeof api?.onIndexTick === "function";
+    const unlisten = canStream ? api!.onIndexTick!(tick => {
+      if (!tick || !Array.isArray(tick.quotes)) return;
+      indexTickRef.current = Number(tick.atMs) || Date.now();
+      setIndexTickAt(indexTickRef.current);
+      setIndexBoard(prev => applyIndexTick(prev, tick));
+    }) : () => {};
+    const renew = () => { if (canStream) void api!.subscribeIndexStream!({ active: true }).catch(() => undefined); };
+    renew();
+    const stopRenew = startVisibleInterval(renew, 10_000, { resumeOnVisible: true });
+    const stopFallback = startVisibleInterval(() => {
+      const at = Date.now();
+      const pushQuiet = at - indexTickRef.current > 8_000;
+      if (pushQuiet || at - indexFullRef.current > 60_000) void loadIndexBoard(false);
+    }, 2_000, { resumeOnVisible: true });
+    return () => {
+      unlisten();
+      stopRenew();
+      stopFallback();
+      if (canStream) void api!.subscribeIndexStream!({ active: false }).catch(() => undefined);
+    };
+  }, [live, loadIndexBoard]);
+
+  const indexTrendByName = useMemo(
+    () => Object.fromEntries((marketPulse?.indices || []).filter(item => item.trend).map(item => [item.name, item.trend])),
+    [marketPulse]
+  );
 
   useEffect(() => {
     void loadMarketPulse(false);
@@ -454,6 +533,10 @@ export default function TodayCockpitView({
     () => reconcilePlansAfterClose(activePlans, mergedQuotes),
     [activePlans, mergedQuotes]
   );
+  const planStatusByCode = useMemo(
+    () => new Map(planReconciliation.map(row => [row.plan.candidate.security.code, row])),
+    [planReconciliation]
+  );
 
   const todayDate = todayShanghaiDate();
   const todayTradesByCode = tAssistant.store.trades[todayDate] || {};
@@ -464,7 +547,7 @@ export default function TodayCockpitView({
       const list = todayTradesByCode[item.code] || [];
       if (!list.length) continue;
       count += list.length;
-      realized += settleTrades(list, item.config).stats.realized;
+      realized += settleTrades(list, item.config, item.code).stats.realized;
     }
     return { count, realized };
   }, [tAssistant.store.items, todayTradesByCode]);
@@ -536,7 +619,7 @@ export default function TodayCockpitView({
     if (item.actionKind === "enable-batch-stop") {
       enableBatchStopLoss();
     } else if (item.actionKind === "open-stock" && item.stock) {
-      onOpenStock({ code: item.stock.code, name: item.stock.name, secid: item.stock.secid || "", assetType: "stock" }, "返回今日驾驶舱");
+      onOpenStock({ code: item.stock.code, name: item.stock.name, secid: item.stock.secid || "", assetType: inferAssetType(item.stock.code) }, "返回今日驾驶舱");
     } else if (item.targetView) {
       onNavigate(item.targetView as WorkspaceView);
     }
@@ -632,11 +715,11 @@ export default function TodayCockpitView({
             <button
               type="button"
               className="secondary-btn"
-              onClick={() => { void refreshCockpit(true, true); void loadMarketPulse(true); }}
-              disabled={refreshing}
+              onClick={() => { void refreshCockpit(true, true); void loadMarketPulse(true); void loadIndexBoard(true); }}
+              disabled={refreshing || pulseLoading}
             >
-              <RefreshCw size={14} className={refreshing ? "spin" : ""} />
-              {refreshing ? "同步中…" : lastRefreshedAt ? `已同步 ${lastRefreshedAt}` : "同步驾驶舱"}
+              <RefreshCw size={14} className={refreshing || pulseLoading ? "spin" : ""} />
+              {refreshing || pulseLoading ? "同步中…" : lastRefreshedAt ? `已同步 ${lastRefreshedAt}` : "同步驾驶舱"}
             </button>
           </div>
         </div>
@@ -674,15 +757,28 @@ export default function TodayCockpitView({
           <div className="cockpit-kpi">
             <span>模拟盘净值 / 浮盈亏</span>
             <strong>{maskSensitiveText(Number(paperSummary?.equity || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 }), privacyMask)}</strong>
-            <small className={Number(paperSummary?.openPnl || 0) >= 0 ? "tone-up" : "tone-down"}>
+            <small className={Number(paperSummary?.openPnl || 0) > 0 ? "tone-up" : Number(paperSummary?.openPnl || 0) < 0 ? "tone-down" : ""}>
               持仓 {openPaperPositions.length} 只 · 浮盈亏 {maskSensitiveText(`${Number(paperSummary?.openPnl || 0) >= 0 ? "+" : ""}${Number(paperSummary?.openPnl || 0).toFixed(0)} 元`, privacyMask)}
             </small>
           </div>
         </div>
       </section>
 
+      <section className="panel index-board" aria-label="主要指数">
+        <IndexBoard
+          snapshot={indexBoard}
+          state={indexBoardState}
+          today={todayDate}
+          trendByName={indexTrendByName}
+          tickAt={live ? indexTickAt : 0}
+          onRetry={() => void loadIndexBoard(true)}
+          onAskAi={canOpenAgent() ? () => { void openAgentForMarket(); } : undefined}
+        />
+      </section>
+
       <section className="panel cockpit-pulse" aria-label="今日大盘">
         <MarketPulseCard
+          showIndices={!indexBoard}
           pulse={marketPulse}
           state={pulseState}
           onRetry={() => void loadMarketPulse(true)}
@@ -775,7 +871,7 @@ export default function TodayCockpitView({
                           <button
                             type="button"
                             className="cockpit-link-row"
-                            onClick={() => onOpenStock({ code: item.code, name: item.name, secid: item.secid, assetType: "stock" }, "返回今日驾驶舱")}
+                            onClick={() => onOpenStock({ code: item.code, name: item.name, secid: item.secid, assetType: inferAssetType(item.code) }, "返回今日驾驶舱")}
                           >
                             <span><b>{item.name}</b> <small>{item.code}</small></span>
                             <span>
@@ -800,7 +896,7 @@ export default function TodayCockpitView({
                               <button
                                 type="button"
                                 className="link-btn"
-                                onClick={() => onOpenStock({ code: note.stock!.code, name: note.stock!.name, secid: note.stock!.secid || "", assetType: "stock" }, "返回今日驾驶舱")}
+                                onClick={() => onOpenStock({ code: note.stock!.code, name: note.stock!.name, secid: note.stock!.secid || "", assetType: inferAssetType(note.stock!.code) }, "返回今日驾驶舱")}
                               >
                                 {note.stock.name} {note.stock.code}
                               </button>
@@ -846,12 +942,12 @@ export default function TodayCockpitView({
                   </thead>
                   <tbody>
                     {preopenRows.slice(0, 10).map(row => (
-                      <tr key={row.code}>
+                      <tr key={row.code} className={row.gapTone === "stop-hit" ? "cockpit-row-danger" : undefined}>
                         <td>
                           <button
                             type="button"
                             className="link-btn"
-                            onClick={() => onOpenStock({ code: row.code, name: row.name, secid: row.secid, assetType: "stock" }, "返回今日驾驶舱")}
+                            onClick={() => onOpenStock({ code: row.code, name: row.name, secid: row.secid, assetType: inferAssetType(row.code) }, "返回今日驾驶舱")}
                           >
                             <b>{row.name}</b> <small>{row.code}</small>
                           </button>{" "}
@@ -885,7 +981,7 @@ export default function TodayCockpitView({
                             <button
                               type="button"
                               className="link-btn"
-                              onClick={() => onOpenStock({ code: row.code, name: row.name, secid: row.secid, assetType: "stock" }, "返回今日驾驶舱")}
+                              onClick={() => onOpenStock({ code: row.code, name: row.name, secid: row.secid, assetType: inferAssetType(row.code) }, "返回今日驾驶舱")}
                             >
                               看图
                             </button>
@@ -914,7 +1010,7 @@ export default function TodayCockpitView({
                     <div className="cockpit-news-meta">
                       <span className="cockpit-chip">{item.type === "announcement" ? "公告" : item.sourceName || "资讯"}</span>
                       {item.confirmation?.label && <span className="cockpit-chip muted">{item.confirmation.label}</span>}
-                      {item.publishedAt && <small>{String(item.publishedAt).slice(5, 16)}</small>}
+                      {item.publishedAt && <small>{newsTimeText(item.publishedAt)}</small>}
                     </div>
                     <p>{item.title}</p>
                   </li>
@@ -943,7 +1039,7 @@ export default function TodayCockpitView({
                       className="cockpit-alert-row"
                       onClick={() => {
                         if (alert.stock && alert.targetView === "dashboard") {
-                          onOpenStock({ code: alert.stock.code, name: alert.stock.name, secid: alert.stock.secid || "", assetType: "stock" }, "返回今日驾驶舱");
+                          onOpenStock({ code: alert.stock.code, name: alert.stock.name, secid: alert.stock.secid || "", assetType: inferAssetType(alert.stock.code) }, "返回今日驾驶舱");
                         } else {
                           onNavigate(alert.targetView);
                         }
@@ -1012,12 +1108,12 @@ export default function TodayCockpitView({
                   </thead>
                   <tbody>
                     {sentinels.slice(0, 18).map(row => (
-                      <tr key={row.code}>
+                      <tr key={row.code} className={planStatusByCode.get(row.code)?.status === "stop-hit" ? "cockpit-row-danger" : undefined}>
                         <td>
                           <button
                             type="button"
                             className="link-btn"
-                            onClick={() => onOpenStock({ code: row.code, name: row.name, secid: row.secid, assetType: "stock" }, "返回今日驾驶舱")}
+                            onClick={() => onOpenStock({ code: row.code, name: row.name, secid: row.secid, assetType: inferAssetType(row.code) }, "返回今日驾驶舱")}
                           >
                             <b>{row.name}</b> <small>{row.code}</small>
                           </button>
@@ -1037,7 +1133,7 @@ export default function TodayCockpitView({
                               <Crosshair size={12} /> {row.monitorSummary}
                             </span>
                           ) : row.planBandLabel ? (
-                            <span><Target size={12} /> 计划 {row.planBandLabel}</span>
+                            <span className="cockpit-plan-band"><Target size={12} /> 计划 {row.planBandLabel} {planStatusChip(row.code)}</span>
                           ) : row.holdingPnlPct !== null ? (
                             <span className={row.holdingPnlPct >= 0 ? "tone-up" : "tone-down"}>
                               持仓浮盈亏 {row.holdingPnlPct >= 0 ? "+" : ""}{row.holdingPnlPct.toFixed(1)}%
@@ -1097,12 +1193,12 @@ export default function TodayCockpitView({
                       const sec = item.plan.candidate.security;
                       const p = item.plan.candidate.plan;
                       return (
-                        <tr key={item.plan.id}>
+                        <tr key={item.plan.id} className={item.status === "stop-hit" ? "cockpit-row-danger" : undefined}>
                           <td>
                             <button
                               type="button"
                               className="link-btn"
-                              onClick={() => onOpenStock({ code: sec.code, name: sec.name, secid: sec.secid, assetType: "stock" }, "返回今日驾驶舱")}
+                              onClick={() => onOpenStock({ code: sec.code, name: sec.name, secid: sec.secid, assetType: sec.assetType || inferAssetType(sec.code) }, "返回今日驾驶舱")}
                             >
                               <b>{sec.name}</b> <small>{sec.code}</small>
                             </button>

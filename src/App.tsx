@@ -1,6 +1,7 @@
 import { usePaperTrading } from "./features/paper-simulation/usePaperTrading";
 import { useBacktestWorkspace } from "./features/backtest/useBacktestWorkspace";
 import { LoadingState } from "./components/terminal/TerminalPrimitives";
+import { inferAssetType } from "./domain/securityIdentifiers";
 import { computeExecutionProjection } from "./domain/executionProjection";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 import { ConfirmDialog, type ConfirmDialogRequest } from "./components/terminal/ConfirmDialog";
@@ -130,11 +131,15 @@ function App() {
       return true;
     }
   });
-  const [view, setView] = useState<View>(() => (
-    typeof window !== "undefined" && window.localStorage?.getItem(DEFAULT_VIEW_STORAGE_KEY) === "signals"
-      ? "signals"
-      : "cockpit"
-  ));
+  const [view, setView] = useState<View>(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage?.getItem(DEFAULT_VIEW_STORAGE_KEY) === "signals"
+        ? "signals"
+        : "cockpit";
+    } catch {
+      return "cockpit";
+    }
+  });
   const [privacyMask, setPrivacyMask] = useState<boolean>(() => {
     try {
       return typeof window !== "undefined" && window.localStorage?.getItem(PRIVACY_MASK_STORAGE_KEY) === "true";
@@ -279,7 +284,8 @@ function App() {
               {
                 code: clicked.code,
                 name: clicked.name || clicked.code,
-                secid: clicked.secid || ""
+                secid: clicked.secid || "",
+                assetType: inferAssetType(clicked.code)
               },
               { view: "cockpit", label: "返回今日驾驶舱" }
             );
@@ -432,6 +438,7 @@ function App() {
     settingsRef,
     settingsLoadState,
     version,
+    refreshSettings,
     persistSettings,
     setThemeMode,
     mergeWatchlistObservations,
@@ -627,6 +634,7 @@ function App() {
     backtestReturnMode,
     backtestCenterMode,
     setBacktestCenterMode,
+    openLeaderboard,
     portfolioMounted,
     portfolioActive,
     backtestDraft,
@@ -1029,6 +1037,7 @@ function App() {
           openBacktest,
           backtestCenterMode,
           setBacktestCenterMode,
+          openLeaderboard,
           backtestDraft,
           setBacktestDraft,
           backtestLoading,
@@ -1142,6 +1151,12 @@ function App() {
         open={masterLocked}
         onUnlocked={() => {
           setMasterLocked(false);
+          void Promise.resolve().then(() => window.stockApi?.resetMarketSourceHealth?.()).catch(() => undefined);
+          void refreshSettings();
+          reconnectRefreshRef.current?.();
+          if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+            window.dispatchEvent(new CustomEvent("a-stock-radar:master-unlocked"));
+          }
           showToast("密钥库已解锁");
         }}
       />

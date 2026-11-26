@@ -106,6 +106,20 @@ test("new secrets are never downgraded to plaintext when safeStorage is unavaila
   );
   assert.equal(encryptCalls, 0);
   assert.equal(encryptSecretForStorage("", unavailable), "");
+
+  const locked = {
+    isLocked: () => true,
+    isEncryptionAvailable: () => false,
+    encryptString: () => {
+      encryptCalls += 1;
+      return Buffer.from("must-not-run");
+    }
+  };
+  assert.throws(
+    () => encryptSecretForStorage("new-secret", locked),
+    (error) => error?.code === "SECRET_STORAGE_LOCKED" && error?.message === "密钥库已锁定，请先输入主密码解锁"
+  );
+  assert.equal(encryptCalls, 0);
 });
 
 test("already protected or empty settings never initialize the OS keychain just to inspect migration", () => {
@@ -465,4 +479,52 @@ test("internal programming errors reach the page as a plain retry hint, not as J
   const plain = await withIpcResult(() => { throw new Error("同花顺接口暂时不可用"); })({});
   assert.equal(plain.error.message, "同花顺接口暂时不可用");
   assert.deepEqual(logged, ["IPC_FAILED"]);
+});
+
+test("storage:kv-set allows values up to 32 MiB while rejecting values over 32 MiB", () => {
+  const { createIpcPayloadBudget, assertIpcPayloadBounded, createTrustedIpcHandler, MAX_IPC_STRING_LENGTH } = require("./security-policy.cjs");
+  const kvBudget = createIpcPayloadBudget("storage:kv-set");
+  assert.equal(kvBudget.limits.bytes, 32 * 1024 * 1024);
+  assert.equal(kvBudget.limits.stringLength, 32 * 1024 * 1024);
+
+  const entry = "file:///app/dist/index.html";
+  const mainFrame = { id: "main-frame", url: entry };
+  const trustedWebContents = { mainFrame, isDestroyed: () => false };
+  const validEvent = { sender: trustedWebContents, senderFrame: mainFrame };
+  const kvHandler = createTrustedIpcHandler((_, payload) => payload.key, () => trustedWebContents, "storage:kv-set", entry);
+
+  const largeValue = "x".repeat(MAX_IPC_STRING_LENGTH + 50_000);
+  assert.equal(kvHandler(validEvent, { key: "a-stock-radar:notes:v1", value: largeValue }), "a-stock-radar:notes:v1");
+  assert.throws(
+    () => assertIpcPayloadBounded({ key: "a-stock-radar:big", value: "x".repeat(32 * 1024 * 1024 + 1) }, "storage:kv-set"),
+    { code: "INVALID_IPC_PAYLOAD" }
+  );
+});
+
+test("H-1: resolveStoredSecret and encryptSecretForStorage reject clearing an existing secret while master-password locked", () => {
+  const lockedStorage = {
+    isLocked: () => true,
+    isEncryptionAvailable: () => false,
+    encryptString: () => { throw new Error("must not encrypt while locked"); }
+  };
+  const encrypt = (value) => encryptSecretForStorage(value, lockedStorage);
+
+  // Clearing an existing non-empty secret while locked must throw SECRET_STORAGE_LOCKED
+  assert.throws(
+    () => resolveStoredSecret("", "safe:EXISTING", encrypt, lockedStorage),
+    { code: "SECRET_STORAGE_LOCKED" }
+  );
+  assert.throws(
+    () => resolveStoredSecret("   ", "safe:EXISTING", encrypt, () => true),
+    { code: "SECRET_STORAGE_LOCKED" }
+  );
+  assert.throws(
+    () => encryptSecretForStorage("", lockedStorage, { previousEncrypted: "safe:EXISTING" }),
+    { code: "SECRET_STORAGE_LOCKED" }
+  );
+
+  // Preserving via mask/undefined or saving empty when no previous secret existed still works
+  assert.equal(resolveStoredSecret("••••••", "safe:EXISTING", encrypt, lockedStorage), "safe:EXISTING");
+  assert.equal(resolveStoredSecret(undefined, "safe:EXISTING", encrypt, lockedStorage), "safe:EXISTING");
+  assert.equal(resolveStoredSecret("", "", encrypt, lockedStorage), "");
 });

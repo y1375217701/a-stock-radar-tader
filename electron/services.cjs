@@ -50,6 +50,18 @@ async function getBatchQuotes(securities) {
   const result = await readTencentBatchQuotes(securities, { signal: serviceSignal() });
   return { quotes: Object.fromEntries(result.quotes), missing: result.missing, source: result.source, fetchedAt: result.fetchedAt };
 }
+// 实时封单数据源：同花顺实时报价 + 五档（个股页）、同花顺涨停池 / 炸板池（涨停池），腾讯五档只兜底。
+const { createThsSealSource } = require("./ths-seal-source.cjs");
+const thsSealSource = createThsSealSource({
+  fetchJson: (url, options, timeoutMs) => _runtime.fetchJson(url, options, timeoutMs),
+  thsQuote: (security, options) => require("./ths-free-market.cjs").thsFreeQuote(security, options),
+  thsFiveRange: (security, options) => require("./ths-free-market.cjs").thsFreeFiveRange(security, options),
+  tencentBatch: (securities, options) => readTencentBatchQuotes(securities, options),
+  log: message => { if (process.env.ASTOCK_DEBUG) console.warn(message); }
+});
+async function readLimitSeals(input = {}, options = {}) {
+  return thsSealSource.read(input, { signal: options?.signal || serviceSignal() });
+}
 const { createConvertibleSource } = require("./ths-convertible.cjs");
 const convertibleBatchQuotes = (bonds, signal) =>
   readTencentBatchQuotes(bonds.map((bond) => ({ code: bond.code, thscode: `${bond.code}.${bond.market === 19 ? "SH" : "SZ"}` })), { signal })
@@ -69,6 +81,26 @@ const { createEtfMarket } = require("./etf-market.cjs");
 const etfMarket = createEtfMarket({ fetchJson: (url, options, timeoutMs) => _runtime.fetchJson(url, options, timeoutMs) });
 async function getEtfMarket(options = {}) {
   return etfMarket.load({ forceRefresh: options?.forceRefresh === true, signal: serviceSignal() });
+}
+// 全球市场与外围资讯（AI 问股的 global_markets / global_news）。
+const { createGlobalMarket } = require("./global-market.cjs");
+const globalMarket = createGlobalMarket({ fetchJson: (url, options, timeoutMs) => _runtime.fetchJson(url, options, timeoutMs) });
+async function getGlobalMarkets(options = {}) {
+  return globalMarket.loadMarkets({ forceRefresh: options?.forceRefresh === true, signal: options?.signal || serviceSignal() });
+}
+async function getGlobalNews(options = {}) {
+  return globalMarket.loadNews({ forceRefresh: options?.forceRefresh === true, signal: options?.signal || serviceSignal(),
+    hours: Number(options?.hours) || 18, limit: Number(options?.limit) || 30 });
+}
+// 驾驶舱指数条（同花顺手机版首页的指数区：上证、深证、创业板、科创50、北证50、沪深300 等）。
+const { createIndexBoard } = require("./index-board.cjs");
+const indexBoard = createIndexBoard({ fetchJson: (url, options, timeoutMs) => _runtime.fetchJson(url, options, timeoutMs) });
+async function getIndexBoard(options = {}) {
+  return indexBoard.load({ forceRefresh: options?.forceRefresh === true, withTrends: options?.withTrends !== false, signal: options?.signal || serviceSignal() });
+}
+/** 指数实时推送的 1 秒快照轮询（不走缓存，返回 stock 字段格式，供 index-stream.cjs 与 SSE 推送合并）。 */
+async function pollIndexQuotes(options = {}) {
+  return indexBoard.pollRaw({ signal: options?.signal || serviceSignal() });
 }
 const { priceLimitRate } = require("./price-limit-rules.cjs");
 const { workerScriptPath } = require("./worker-runner.cjs");
@@ -156,6 +188,8 @@ function buildStrategySignalReportInWorker(...args) { return _strategy_scan.buil
 function dailyBarAsOf(...args) { return _strategy_scan.dailyBarAsOf(...args); }
 function configureDailyBarStore(...args) { return _strategy_scan.configureDailyBarStore(...args); }
 function scanStrategySignals(...args) { return _strategy_scan.scanStrategySignals(...args); }
+function strategyLeaderboard(...args) { return _strategy_scan.strategyLeaderboard(...args); }
+function getStrategyLeaderboardProgress(...args) { return _strategy_scan.getStrategyLeaderboardProgress(...args); }
 // ── 提取到 electron/services/fuyao-review.cjs（P0-2b 拆分）；此处回接保持原契约 ──
 const _fuyao_review = require("./services/fuyao-review.cjs");
 const {
@@ -241,7 +275,12 @@ module.exports = {
   getMarketSourceHealth,
   getConvertibleBonds,
   getEtfMarket,
+  getGlobalMarkets,
+  getGlobalNews,
+  getIndexBoard,
+  pollIndexQuotes,
   getBatchQuotes,
+  readLimitSeals,
   configureConvertibleRosterStore,
   configureStockIndustryStore,
   configureDailyBarStore,
@@ -258,6 +297,8 @@ module.exports = {
   discoverLimitUps,
   discoverRecentLimitUps,
   scanStrategySignals,
+  strategyLeaderboard,
+  getStrategyLeaderboardProgress,
   getLimitUpSectorBoard,
   getSectorStrengthBoard,
   getSectorLimitUpCount,

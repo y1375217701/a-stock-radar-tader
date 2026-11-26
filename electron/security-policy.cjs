@@ -1,6 +1,7 @@
 const MASK_CHARACTER = "•";
 const MAX_EXTERNAL_URL_LENGTH = 2048;
 const SECRET_STORAGE_UNAVAILABLE = "SAFE_STORAGE_UNAVAILABLE";
+const SECRET_STORAGE_LOCKED = "SECRET_STORAGE_LOCKED";
 const BACKTEST_SETTING_KEYS = Object.freeze([
   "selectedStrategies",
   "riskProfile",
@@ -68,14 +69,29 @@ function isAllowedRendererNavigation(targetUrl, rendererEntryUrl) {
   }
 }
 
-function resolveStoredSecret(nextValue, previousEncrypted, encryptSecret) {
+function isSameOriginUrl(a, b) {
+  try {
+    return new URL(String(a)).origin === new URL(String(b)).origin;
+  } catch {
+    return false;
+  }
+}
+
+function resolveStoredSecret(nextValue, previousEncrypted, encryptSecret, storageOrIsLocked) {
   if (typeof nextValue === 'string' && nextValue.includes(MASK_CHARACTER) && !/^•+$/.test(nextValue.trim())) {
     throw Object.assign(new TypeError('请清空掩码后完整输入新密钥'), { code: 'INVALID_SECRET_MASK' });
   }
   if (typeof nextValue !== "string" || /^•+$/.test(nextValue.trim())) {
     return previousEncrypted || "";
   }
-  return encryptSecret(nextValue.trim());
+  const trimmed = nextValue.trim();
+  const locked = typeof storageOrIsLocked === "function"
+    ? Boolean(storageOrIsLocked())
+    : isStorageLocked(storageOrIsLocked);
+  if (!trimmed && previousEncrypted && locked) {
+    throw secretStorageLockedError();
+  }
+  return encryptSecret(trimmed);
 }
 
 function resolveTestSecret(nextValue, savedPlaintext) {
@@ -102,9 +118,29 @@ function secretStorageUnavailableError() {
   return error;
 }
 
-function encryptSecretForStorage(value, storage) {
+function secretStorageLockedError() {
+  const error = new Error("密钥库已锁定，请先输入主密码解锁");
+  error.code = SECRET_STORAGE_LOCKED;
+  return error;
+}
+
+function isStorageLocked(storage) {
+  try {
+    return typeof storage?.isLocked === "function" && Boolean(storage.isLocked());
+  } catch {
+    return false;
+  }
+}
+
+function encryptSecretForStorage(value, storage, options = {}) {
   const plaintext = typeof value === "string" ? value : "";
-  if (!plaintext) return "";
+  if (!plaintext) {
+    if (options?.previousEncrypted && isStorageLocked(storage)) {
+      throw secretStorageLockedError();
+    }
+    return "";
+  }
+  if (isStorageLocked(storage)) throw secretStorageLockedError();
   if (!safeStorageIsAvailable(storage)) throw secretStorageUnavailableError();
   try {
     const encrypted = storage.encryptString(plaintext);
@@ -114,7 +150,10 @@ function encryptSecretForStorage(value, storage) {
     const encoded = Buffer.from(encrypted).toString("base64");
     if (!encoded) throw new Error("safeStorage returned an empty encrypted value");
     return `safe:${encoded}`;
-  } catch {
+  } catch (error) {
+    if (error?.code === SECRET_STORAGE_LOCKED || isStorageLocked(storage)) {
+      throw secretStorageLockedError();
+    }
     throw secretStorageUnavailableError();
   }
 }
@@ -253,13 +292,17 @@ const IPC_PAYLOAD_LIMITS = Object.freeze({ nodes: 1_000_000, keys: 500_000, byte
 const RESEARCH_IPC_PAYLOAD_LIMITS = Object.freeze({ nodes: 10_000_000, keys: 4_000_000, bytes: 96 * 1024 * 1024, stringLength: MAX_IPC_STRING_LENGTH });
 // backup:run carries serialized localStorage entries up to 48 MiB (aligned with main.cjs).
 const BACKUP_IPC_PAYLOAD_LIMITS = Object.freeze({ nodes: 1_000_000, keys: 500_000, bytes: BACKUP_RUN_MAX_BYTES, stringLength: BACKUP_RUN_MAX_BYTES });
+// storage:kv-set carries serialized localStorage entries up to 32 MiB (aligned with local-kv-sqlite.cjs MAX_VALUE_BYTES).
+const KV_IPC_PAYLOAD_LIMITS = Object.freeze({ nodes: 1_000_000, keys: 500_000, bytes: 32 * 1024 * 1024, stringLength: 32 * 1024 * 1024 });
 
 function createIpcPayloadBudget(channel) {
   const limits = channel === "trend-screener:research"
     ? RESEARCH_IPC_PAYLOAD_LIMITS
     : channel === "backup:run"
       ? BACKUP_IPC_PAYLOAD_LIMITS
-      : IPC_PAYLOAD_LIMITS;
+      : channel === "storage:kv-set"
+        ? KV_IPC_PAYLOAD_LIMITS
+        : IPC_PAYLOAD_LIMITS;
   return { nodes: 0, keys: 0, bytes: 0, limits };
 }
 
@@ -374,6 +417,7 @@ function redactRuntimeText(value) {
 
 module.exports = {
   SECRET_STORAGE_UNAVAILABLE,
+  SECRET_STORAGE_LOCKED,
   createTrustedIpcHandler,
   withIpcResult,
   createIpcPayloadBudget,
@@ -384,6 +428,8 @@ module.exports = {
   encryptSecretForStorage,
   isAllowedRendererNavigation,
   isExpectedRendererEntry,
+  isSameOriginUrl,
+  isStorageLocked,
   isTrustedMainFrameIpcEvent,
   migrateLegacyStoredSecrets,
   normalizeExternalHttpsUrl,

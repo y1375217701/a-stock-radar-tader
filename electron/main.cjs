@@ -16,6 +16,7 @@ const {
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const crypto = require("node:crypto");
 const { createRuntimeLogger } = require("./runtime-diagnostics.cjs");
 const { pathToFileURL } = require("node:url");
 const { createCustomStrategyStore } = require("./custom-strategy-store.cjs");
@@ -26,6 +27,7 @@ const { resetMarketSourceHealth } = require("./market-source-health.cjs");
 const {
   capItemsPreservingFavorites,
   readJsonWithBackup,
+  renameWithRetrySync,
   tightenUserDataPermissions,
   writeJsonAtomic
 } = require("./persistence.cjs");
@@ -74,6 +76,7 @@ const {
   decryptStoredSecret,
   encryptSecretForStorage,
   isAllowedRendererNavigation,
+  isSameOriginUrl,
   migrateLegacyStoredSecrets,
   normalizeExternalHttpsUrl,
   redactRuntimeText,
@@ -88,7 +91,12 @@ const {
   getMarketSourceHealth,
   getConvertibleBonds,
   getEtfMarket,
+  getGlobalMarkets,
+  getGlobalNews,
+  getIndexBoard,
+  pollIndexQuotes,
   getBatchQuotes,
+  readLimitSeals,
   getReviewIndexChart,
   getFuyaoReviewData,
   configureConvertibleRosterStore,
@@ -106,6 +114,8 @@ const {
   discoverRecentLimitUps,
   getPreviousLimitUpFailedBoardSnapshot,
   scanStrategySignals,
+  strategyLeaderboard,
+  getStrategyLeaderboardProgress,
   checkTrendExecution,
   evaluateTrendResearch,
   getLimitUpSectorBoard,
@@ -155,6 +165,7 @@ const { registerAllIpc } = require("./ipc/register-all.cjs");
 const { buildNewsImpactPromptInput } = require("./news-service.cjs");
 const trendScreener = createTrendScreenerService(createTrendMarketData({ ths: trendThsLane, dailyStore: dailyBarStore, asOf: dailyBarAsOf }));
 let restoreInProgress = false;
+let restoreCommitting = false;
 const reviewWindows = createReviewWindowManager({
   BrowserWindow,
   screen,
@@ -197,15 +208,38 @@ function applyWindowTheme(mode = "system") {
   return themeMode;
 }
 
+const DEBUG_LOG_MAX_BYTES = 1024 * 1024;
 function debugLog(message) {
   if (!process.env.ASTOCK_DEBUG) return;
   try {
     const safeMessage = redactRuntimeText(message).replace(/[\r\n]+/g, " ");
-    fs.appendFileSync(
-      path.join(app.getPath("temp"), "astock-monitor-startup.log"),
-      `${new Date().toISOString()} ${safeMessage}\n`,
-      "utf8"
-    );
+    const logDir = app.getPath("userData");
+    if (!logDir) return;
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    const logPath = path.join(logDir, "astock-monitor-startup.log");
+    let currentSize = 0;
+    try {
+      const stat = fs.lstatSync(logPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) return;
+      currentSize = stat.size;
+    } catch (error) {
+      if (error?.code !== "ENOENT") return;
+    }
+    const line = `${new Date().toISOString()} ${safeMessage}\n`;
+    const exceedCap = currentSize + Buffer.byteLength(line, "utf8") > DEBUG_LOG_MAX_BYTES;
+    const noFollow = fs.constants?.O_NOFOLLOW || 0;
+    const flags = exceedCap
+      ? (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollow)
+      : (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | noFollow);
+    const fd = fs.openSync(logPath, flags, 0o600);
+    try {
+      fs.writeSync(fd, line, 0, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (process.platform !== "win32") {
+      try { fs.chmodSync(logPath, 0o600); } catch { /* ignore */ }
+    }
   } catch {
     // Debug logging must never affect application startup.
   }
@@ -260,9 +294,12 @@ function getCorruptedOnLoad() {
   return [...corruptedOnLoad];
 }
 
-function writeJson(name, value, validator, synchronizeBackup = false) {
+function writeJson(name, value, validator, synchronizeBackup = false, options = {}) {
   if (restoredProfilePendingRestart) {
     throw Object.assign(new Error("备份恢复完成，应用正在重启"), { code: "BACKUP_RESTARTING" });
+  }
+  if (typeof restoreCommitting !== "undefined" && restoreCommitting && options?.allowDuringRestoreCommit !== true) {
+    throw Object.assign(new Error("正在恢复备份，请稍后再试"), { code: "BACKUP_BUSY" });
   }
   return writeJsonAtomic(jsonPath(name), backupJsonPath(name), value, validator,
     error => runtimeErrorLog("persistence-backup-degraded", error, name), { synchronizeBackup });
@@ -529,7 +566,6 @@ function normalizeSettings(value) {
   )];
   return {
     ...fallback,
-    ...input,
     // The application topology is fixed: THS is the requested primary and
     // Eastmoney is the first automatic fallback/verification source.
     provider: "ths",
@@ -879,6 +915,74 @@ function serviceRequestId(value, required = false) {
   return value.trim();
 }
 
+const activeRequestControllers = new Map();
+
+function createCancelError() {
+  return Object.assign(new Error("任务已取消"), { code: "JOB_CANCELLED", name: "AbortError" });
+}
+
+function trackAbortableRequest(runtime) {
+  const controller = new AbortController();
+  const owner = runtime?.owner;
+  const requestId = runtime?.requestId;
+  const entry = { requestId, controller };
+  if (owner !== undefined) {
+    let set = activeRequestControllers.get(owner);
+    if (!set) {
+      set = new Set();
+      activeRequestControllers.set(owner, set);
+    }
+    set.add(entry);
+  }
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (owner !== undefined) {
+      const set = activeRequestControllers.get(owner);
+      if (set) {
+        set.delete(entry);
+        if (!set.size) activeRequestControllers.delete(owner);
+      }
+    }
+  };
+  return { signal: controller.signal, abort: reason => controller.abort(reason ?? createCancelError()), cleanup };
+}
+
+function cancelAbortableOwner(owner, reason = createCancelError()) {
+  const set = activeRequestControllers.get(owner);
+  if (!set) return 0;
+  activeRequestControllers.delete(owner);
+  let count = 0;
+  for (const entry of set) {
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(reason);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function cancelAbortableRequest(request, reason = createCancelError()) {
+  const owner = request?.owner;
+  const requestId = request?.requestId;
+  if (owner === undefined || !requestId) return false;
+  const set = activeRequestControllers.get(owner);
+  if (!set) return false;
+  let cancelled = false;
+  for (const entry of [...set]) {
+    if (entry.requestId === requestId) {
+      set.delete(entry);
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(reason);
+        cancelled = true;
+      }
+    }
+  }
+  if (!set.size) activeRequestControllers.delete(owner);
+  return cancelled;
+}
+
 function serviceRequestRuntime(event, input = {}) {
   const requestId = serviceRequestId(input?.requestId);
   const timeoutMs = input?.timeoutMs;
@@ -893,6 +997,7 @@ function serviceRequestRuntime(event, input = {}) {
     serviceJobOwners.add(sender);
     const cancelOwner = () => {
       cancelServiceOwner(sender.id);
+      if (typeof cancelAbortableOwner === "function") cancelAbortableOwner(sender.id);
       // Ownership survives destruction; resolving the current trusted window
       // here excludes a destroyed sender and can also select its replacement.
       if (trendScanOwner?.sender === sender) {
@@ -1022,7 +1127,17 @@ function createWindow() {
     try {
       const next = createdWindow.getBounds?.();
       if (!next || !(next.width >= 600 && next.height >= 400)) return;
-      fs.writeFileSync(boundsFile, JSON.stringify({ x: next.x, y: next.y, width: next.width, height: next.height }), { mode: 0o600 });
+      const tmpBoundsFile = `${boundsFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(
+          tmpBoundsFile,
+          JSON.stringify({ x: next.x, y: next.y, width: next.width, height: next.height }),
+          { mode: 0o600, flag: "wx" }
+        );
+        renameWithRetrySync(tmpBoundsFile, boundsFile);
+      } finally {
+        try { if (fs.existsSync(tmpBoundsFile)) fs.unlinkSync(tmpBoundsFile); } catch { /* ignore */ }
+      }
     } catch { /* best-effort window bounds persistence */ }
   };
   const scheduleSaveMainBounds = () => {
@@ -1033,7 +1148,7 @@ function createWindow() {
   };
   createdWindow.on?.("resize", scheduleSaveMainBounds);
   createdWindow.on?.("move", scheduleSaveMainBounds);
-  createdWindow.once?.("closed", () => {
+  createdWindow.on?.("close", () => {
     if (boundsTimer) { clearTimeout(boundsTimer); boundsTimer = null; }
     saveMainBounds();
   });
@@ -1057,9 +1172,9 @@ function createWindow() {
       return;
     }
     if (process.platform !== "win32") return;
-    event.preventDefault();
     const availableTray = createTray();
     if (!availableTray || availableTray.isDestroyed()) return;
+    event.preventDefault();
     if (!createdWindow.isDestroyed()) createdWindow.hide();
     debugLog("window hidden to tray");
   });
@@ -1245,11 +1360,13 @@ async function cleanupStorageCache(input) {
   if (target === "stale-bars") {
     const res = typeof dailyBarStore?.cleanupStaleBars === "function"
       ? await dailyBarStore.cleanupStaleBars()
-      : { removedTmp: 0, removedStale: 0 };
+      : { removedTmp: 0, removedOrphans: 0 };
+    const removedTmp = res?.removedTmp ?? 0;
+    const removedOrphans = res?.removedOrphans ?? 0;
     cachedStorageSummary = null;
     return {
       ok: true,
-      message: `已清理 ${res.removedTmp} 个临时文件与 ${res.removedStale} 份过期/退市日线`,
+      message: `已清理 ${removedTmp} 个临时文件与 ${removedOrphans} 份过期/退市日线`,
       summary: computeStorageSummary()
     };
   }
@@ -1322,6 +1439,7 @@ function aiProfiles() {
       return writeJson("ai-profiles", value, isAiProfileStore, true);
     },
     encrypt: encryptSecret, decrypt: decryptSecret,
+    isLocked: () => secretStorage().isLocked(),
     legacy: () => { const settings = settingsForService(); return { baseUrl: settings.aiBaseUrl, model: settings.aiModel, apiKey: settings.aiApiKey }; }
   });
   return aiProfileStore;
@@ -1384,12 +1502,21 @@ async function loadAiStockProfiles(securities, { signal, track = factory => fact
   let cursor = 0;
   let noticesStopped = false;
   let deadlineTimer;
+  let onNoticeAbort;
   const noticeDeadline = new Promise(resolve => {
     deadlineTimer = setTimeout(() => {
       noticesStopped = true;
       resolve();
     }, 15000);
     deadlineTimer.unref?.();
+    if (signal) {
+      onNoticeAbort = () => {
+        noticesStopped = true;
+        resolve();
+      };
+      if (signal.aborted) onNoticeAbort();
+      else signal.addEventListener("abort", onNoticeAbort, { once: true });
+    }
   });
   const noticesDone = track(() => Promise.all(Array.from({ length: Math.min(4, list.length) }, async () => {
     while (!noticesStopped && cursor < list.length && !signal?.aborted) {
@@ -1420,6 +1547,9 @@ async function loadAiStockProfiles(securities, { signal, track = factory => fact
   } finally {
     noticesStopped = true;
     clearTimeout(deadlineTimer);
+    if (signal && onNoticeAbort) {
+      try { signal.removeEventListener("abort", onNoticeAbort); } catch { /* ignore */ }
+    }
   }
   signal?.throwIfAborted();
   const profiles = [];
@@ -1437,15 +1567,26 @@ let workspaceAgentSnapshot = { tItems: [], plans: [], paperPositions: [], notes:
 let stockAgentInstance = null;
 function stockAgent() {
   if (stockAgentInstance) return stockAgentInstance;
-  // 每次调用新建一份：复盘技能内部会缓存板块数据和失败结果，长期复用会一直拿旧数据。
-  const reviewSkills = () => createReviewSkills({
-    loadFuyao: () => getFuyaoReviewData(),
+  const createAgentReviewSkills = () => createReviewSkills({
+    loadFuyao: ({ signal } = {}) => getFuyaoReviewData({ signal }),
     loadSectorBoard: () => getSectorStrengthBoard(settingsForService()),
     analyzeSector: name => analyzeSector({ name }, settingsForService()),
-    loadProfiles: list => loadAiStockProfiles(list),
+    loadProfiles: (list, { signal } = {}) => loadAiStockProfiles(list, { signal }),
     previousReviews: count => (typeof aiService === "function" ? aiService().recentMarketReviews("", count) : []),
     situationOf
   });
+  const reviewSkillsByLifecycle = new WeakMap();
+  const reviewSkillsFor = lifecycle => {
+    if (lifecycle && typeof lifecycle === "object") {
+      let instance = reviewSkillsByLifecycle.get(lifecycle);
+      if (!instance) {
+        instance = createAgentReviewSkills();
+        reviewSkillsByLifecycle.set(lifecycle, instance);
+      }
+      return instance;
+    }
+    return createAgentReviewSkills();
+  };
   const tools = createStockAgentTools({
     search: query => searchSecurities(query),
     quote: security => getQuoteSnapshot(security, settingsForService()),
@@ -1467,10 +1608,13 @@ function stockAgent() {
     strategies: security => strategyHitsForStock(security),
     diagnosis: security => analyzeSecurity(security, settingsForService()),
     sectorBoard: () => getSectorStrengthBoard(settingsForService()),
-    reviewSkill: (skill, args) => reviewSkills().runSkill(skill, args),
+    reviewSkill: (skill, args, lifecycle) => reviewSkillsFor(lifecycle).runSkill(skill, args, { signal: lifecycle?.signal }),
     indexCharts: () => Promise.all([["1.000001", "上证指数"], ["0.399001", "深证成指"], ["0.399006", "创业板指"], ["1.000300", "沪深300"], ["1.000985", "中证全指"]]
       .map(([secid, name]) => getReviewIndexChart(secid, { range: "3m", limit: 90 }).then(chart => ({ code: secid.slice(2), name, rows: chart?.rows || [] }), () => ({ code: secid.slice(2), name, rows: [] })))),
     etfMarket: () => getEtfMarket(),
+    globalMarkets: lifecycle => getGlobalMarkets({ signal: lifecycle?.signal }),
+    globalNews: (args, lifecycle) => getGlobalNews({ hours: args?.hours, limit: args?.limit, signal: lifecycle?.signal }),
+    marketNews: lifecycle => getNewsFeed({ scope: "all", limit: 80 }, settingsForService(), { signal: lifecycle?.signal }),
     myPortfolio: code => {
       const holdingsValidator = typeof usableHoldings !== "undefined" ? usableHoldings : undefined;
       const watchlistValidator = typeof usableWatchlist !== "undefined" ? usableWatchlist : undefined;
@@ -1519,6 +1663,43 @@ function stockAgent() {
     store: { read: () => readJson("stock-agent", null, isAgentStore), write: value => writeJson("stock-agent", value, isAgentStore, true) }
   });
   return stockAgentInstance;
+}
+
+// 驾驶舱指数实时推送：页面订阅并每 10 秒续租，行情一变就经 market:index-tick 推给主窗口。
+let indexStreamInstance = null;
+function indexStream() {
+  if (!indexStreamInstance) {
+    const { createIndexStream, createFetchSse } = require("./index-stream.cjs");
+    indexStreamInstance = createIndexStream({
+      openSse: createFetchSse(),
+      pollQuotes: ({ signal }) => pollIndexQuotes({ signal }),
+      emit: payload => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const contents = mainWindow.webContents;
+        if (contents && !contents.isDestroyed()) contents.send("market:index-tick", payload);
+      },
+      log: message => debugLog(message)
+    });
+  }
+  return indexStreamInstance;
+}
+
+// 涨停封单实时推送：涨停池与个股页按 owner 订阅并续租，封单一变就经 market:seal-tick 推给主窗口。
+let limitSealInstance = null;
+function limitSealStream() {
+  if (!limitSealInstance) {
+    const { createLimitSealStream } = require("./limit-seal-stream.cjs");
+    limitSealInstance = createLimitSealStream({
+      readSeals: (input, options) => readLimitSeals(input, options),
+      emit: payload => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const contents = mainWindow.webContents;
+        if (contents && !contents.isDestroyed()) contents.send("market:seal-tick", payload);
+      },
+      log: message => debugLog(message)
+    });
+  }
+  return limitSealInstance;
 }
 
 function emitAiStream(payload) {
@@ -1607,25 +1788,41 @@ if (!hasSingleInstanceLock) {
     customStrategiesForScan,
     customStrategyStore,
     kvGet: key => localKvStore().get(key),
-    kvSet: (key, value) => localKvStore().set(key, value),
+    kvSet: (key, value) => {
+      if (restoredProfilePendingRestart || isQuitting || restoreCommitting) return false;
+      return localKvStore().set(key, value);
+    },
     localKvMirror: {
       keys: () => localKvStore().keys(),
       get: key => localKvStore().get(key),
       set: (key, value) => localKvStore().set(key, value),
-      remove: key => localKvStore().remove(key)
+      remove: key => localKvStore().remove(key),
+      replaceKeys: (entries, removeKeys) => localKvStore().replaceKeys(entries, removeKeys)
     },
+    isSecretLocked: () => secretStorage().isLocked(),
     getMasterPasswordStatus: () => secretStorage().status(),
-    setMasterPassword: input => secretStorage().setMasterPassword(String(input?.newPassword || ""), String(input?.currentPassword || "")),
+    setMasterPassword: async input => {
+      const status = await secretStorage().setMasterPassword(String(input?.newPassword || ""), String(input?.currentPassword || ""));
+      loadStoredSettings.cached = undefined;
+      settingsForService.cached = undefined;
+      return status;
+    },
     unlockMasterPassword: async input => {
       const password = typeof input === "string" ? input : String(input?.password || "");
       const status = await secretStorage().unlockMasterPassword(password);
       loadStoredSettings.cached = undefined;
       settingsForService.cached = undefined;
+      try { resetMarketSourceHealth(); } catch { /* ignore */ }
+      try { resetNewsCache(); } catch { /* ignore */ }
+      try { resetProfessionalReviewCache(); } catch { /* ignore */ }
       return status;
     },
-    clearMasterPassword: input => {
+    clearMasterPassword: async input => {
       const currentPassword = typeof input === "string" ? input : String(input?.currentPassword || "");
-      return secretStorage().clearMasterPassword(currentPassword);
+      const status = await secretStorage().clearMasterPassword(currentPassword);
+      loadStoredSettings.cached = undefined;
+      settingsForService.cached = undefined;
+      return status;
     },
     setAppZoomFactor,
     resetNewsCache,
@@ -1635,6 +1832,9 @@ if (!hasSingleInstanceLock) {
     reviewWindows,
     closeReviewWindow: () => reviewWindows.closeWindow(),
     setRestoreInProgress: active => { restoreInProgress = Boolean(active); },
+    setRestoreCommitting: active => { restoreCommitting = Boolean(active); },
+    isSameOriginUrl,
+    trackAbortableRequest,
     showSystemNotification,
     intervalReminders,
     noteWatcher,
@@ -1652,6 +1852,9 @@ if (!hasSingleInstanceLock) {
     resetMarketSourceHealth,
     getConvertibleBonds,
     getEtfMarket,
+    getIndexBoard,
+    subscribeIndexStream: options => indexStream().subscribe({ active: options?.active !== false }),
+    subscribeLimitSeals: input => limitSealStream().subscribe(input),
     getBatchQuotes,
     getFuyaoReviewData,
     getDataFederation,
@@ -1672,8 +1875,14 @@ if (!hasSingleInstanceLock) {
     getConceptChain,
     analyzeSector,
     scanStrategySignals,
+    strategyLeaderboard,
+    getStrategyLeaderboardProgress,
     getDailyBarCoverage: () => dailyBarStore?.getCoverageSummary?.() || null,
-    cancelServiceJob,
+    cancelServiceJob: request => {
+      const cancelledService = cancelServiceJob(request);
+      const cancelledTracked = cancelAbortableRequest(request);
+      return Boolean(cancelledService || cancelledTracked);
+    },
     getStrategyDefinitions,
     evaluateTrendResearch,
     checkTrendExecution,
@@ -1719,10 +1928,14 @@ const finishShutdown = createShutdownGate({
       Promise.resolve().then(shutdownServiceResources),
       Promise.resolve().then(shutdownThsTokenManager),
       Promise.resolve().then(() => aiServiceInstance?.shutdown()),
-      Promise.resolve().then(() => stockAgentInstance?.shutdown()),
-      Promise.resolve().then(() => localKvStoreInstance?.close?.())
+      Promise.resolve().then(() => stockAgentInstance?.shutdown())
     ]);
     for (const result of results) if (result.status === "rejected") runtimeErrorLog("shutdown-resource", result.reason);
+    try {
+      localKvStoreInstance?.close?.();
+    } catch (error) {
+      runtimeErrorLog("shutdown-resource", error);
+    }
   },
   complete: () => app.quit(),
   onError: error => runtimeErrorLog("shutdown-cleanup", error)
@@ -1730,17 +1943,34 @@ const finishShutdown = createShutdownGate({
 
 app.on("before-quit", (event) => {
   isQuitting = true;
+  try {
+    localKvStoreInstance?.close?.();
+  } catch (error) {
+    runtimeErrorLog("shutdown-resource", error);
+  }
+  for (const owner of [...activeRequestControllers.keys()]) {
+    cancelAbortableOwner(owner);
+  }
   activeNotifications.clear();
   cancelRendererRecovery();
   trendScanOwner = undefined;
   trendScreener.cancel();
+  indexStreamInstance?.shutdown();
+  limitSealInstance?.shutdown();
   dailyBarStore?.shutdown?.();
   noteWatcherInstance?.stop();
   intervalReminders.stop();
   finishShutdown(event);
 });
 
-app.on("will-quit", destroyTray);
+app.on("will-quit", () => {
+  try {
+    localKvStoreInstance?.close?.();
+  } catch (error) {
+    runtimeErrorLog("shutdown-resource", error);
+  }
+  destroyTray();
+});
 
 app.on("window-all-closed", () => {
   if (process.platform === "darwin") {

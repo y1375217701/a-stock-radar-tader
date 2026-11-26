@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, type MutableRefObject } from "react";
+import { lazy, memo, Suspense, useCallback, useRef, type MutableRefObject } from "react";
 import { LoadingState } from "./terminal/TerminalPrimitives";
 import { WorkspaceErrorBoundary } from "./AppErrorBoundary";
 import type { FailedBoardCache, FailedBoardViewState } from "../features/dashboard/PreviousLimitUpFailedBoards";
@@ -24,10 +24,49 @@ import type { BacktestHistoryRecord } from "../features/backtest/backtestTypes";
 const MultiStockCompareView = lazy(() => import("../features/market/MultiStockCompareView"));
 // 两个常驻（hidden keep-alive）的大视图用 memo：根组件每次行情轮询更新时，props 未变就不重渲染。
 const PortfolioBacktestView = lazy(() => import("../features/backtest/PortfolioBacktestView").then((module) => ({ default: memo(module.default) })));
+const StrategyLeaderboardView = lazy(() => import("../features/backtest/StrategyLeaderboardView").then((module) => ({ default: memo(module.default) })));
 const BacktestView = lazy(() =>
   import("../features/backtest/BacktestView").then((module) => ({ default: module.BacktestView }))
 );
 const ProfessionalReview = lazy(() => import("../ProfessionalReview").then((module) => ({ default: memo(module.default) })));
+
+function KeepAliveProfessionalReview({
+  openAnalysis,
+  addNoteToT,
+  openBacktest,
+  navigateTo,
+  holdings
+}: {
+  openAnalysis: AppWorkspaceRoutesProps["openAnalysis"];
+  addNoteToT: AppWorkspaceRoutesProps["addNoteToT"];
+  openBacktest: AppWorkspaceRoutesProps["openBacktest"];
+  navigateTo: AppWorkspaceRoutesProps["navigateTo"];
+  holdings: HoldingItem[];
+}) {
+  const handlersRef = useRef({ openAnalysis, openBacktest, navigateTo });
+  handlersRef.current = { openAnalysis, openBacktest, navigateTo };
+  const handleOpenStock = useCallback(
+    (stock: Security) => handlersRef.current.openAnalysis(stock, { view: "review", label: "返回专业复盘" }),
+    []
+  );
+  const handleOpenBacktest = useCallback(
+    (stock?: Security) => handlersRef.current.openBacktest(stock),
+    []
+  );
+  const handleNavigate = useCallback(
+    (next: string) => (next === "backtest" ? handlersRef.current.openBacktest() : handlersRef.current.navigateTo(next as View)),
+    []
+  );
+  return (
+    <ProfessionalReview
+      onOpenStock={handleOpenStock}
+      onAddToT={addNoteToT}
+      onOpenBacktest={handleOpenBacktest}
+      onNavigate={handleNavigate}
+      holdings={holdings}
+    />
+  );
+}
 const StrategySignalsView = lazy(() => import("../features/strategy-selection/StrategySignalsView"));
 const SectorExplorerPanel = lazy(() => import("../SectorExplorerPanel"));
 const LazyNewsView = lazy(() => import("../features/information/NewsView").then(module => ({ default: module.NewsView })));
@@ -133,8 +172,9 @@ type AppWorkspaceRoutesProps = {
   portfolioOpenSingle: () => void;
   portfolioOpenSecurity: (security: Security) => void;
   openBacktest: (security?: Security | null) => void;
-  backtestCenterMode: "single" | "portfolio";
-  setBacktestCenterMode: React.Dispatch<React.SetStateAction<"single" | "portfolio">>;
+  backtestCenterMode: "single" | "portfolio" | "leaderboard";
+  setBacktestCenterMode: React.Dispatch<React.SetStateAction<"single" | "portfolio" | "leaderboard">>;
+  openLeaderboard: () => void;
   backtestDraft: BacktestViewProps["draft"];
   setBacktestDraft: React.Dispatch<React.SetStateAction<BacktestViewProps["draft"]>>;
   backtestLoading: boolean;
@@ -257,6 +297,7 @@ export function renderAppWorkspaceRoutes(props: AppWorkspaceRoutesProps) {
     openBacktest,
     backtestCenterMode,
     setBacktestCenterMode,
+    openLeaderboard,
     backtestDraft,
     setBacktestDraft,
     backtestLoading,
@@ -668,12 +709,20 @@ export function renderAppWorkspaceRoutes(props: AppWorkspaceRoutesProps) {
               onSyncCostToHolding={(code, shares, newCost, name) => {
                 const clampedCost = clampHoldingCostPrice(newCost);
                 const safeShares = Math.max(1, Math.round(shares));
-                void saveHoldings(items => {
+                return saveHoldings(items => {
                   const nowIso = new Date().toISOString();
                   if (items.some(item => item.code === code)) {
                     return items.map(item =>
                       item.code === code
-                        ? { ...item, shares: safeShares, costPrice: clampedCost, updatedAt: nowIso }
+                        ? {
+                            ...item,
+                            shares: safeShares,
+                            ...(typeof item.sellableShares === "number" && Number.isFinite(item.sellableShares)
+                              ? { sellableShares: Math.max(0, Math.min(Math.floor(item.sellableShares), safeShares)) }
+                              : {}),
+                            costPrice: clampedCost,
+                            updatedAt: nowIso
+                          }
                         : item
                     );
                   }
@@ -692,6 +741,7 @@ export function renderAppWorkspaceRoutes(props: AppWorkspaceRoutesProps) {
                   ].sort((a, b) => a.code.localeCompare(b.code));
                 }).then(ok => {
                   if (ok) showToast(`已同步 ${code} 做T后成本 ¥${clampedCost.toFixed(3)} 到持仓`);
+                  return ok;
                 });
               }}
               onOpenStock={(stock: Security) => openAnalysis(stock, { view: "t-assistant", label: "返回做T助手" })}
@@ -717,11 +767,11 @@ export function renderAppWorkspaceRoutes(props: AppWorkspaceRoutesProps) {
         <div hidden={view !== "review"}>
           <WorkspaceErrorBoundary key="review" label="专业复盘" onReturnHome={() => navigateTo("signals")}>
             <Suspense fallback={<LoadingState />}>
-              <ProfessionalReview
-                onOpenStock={(stock: Security) => openAnalysis(stock, { view: "review", label: "返回专业复盘" })}
-                onAddToT={addNoteToT}
-                onOpenBacktest={(stock?: Security) => openBacktest(stock)}
-                onNavigate={(next: string) => next === "backtest" ? openBacktest() : navigateTo(next as View)}
+              <KeepAliveProfessionalReview
+                openAnalysis={openAnalysis}
+                addNoteToT={addNoteToT}
+                openBacktest={openBacktest}
+                navigateTo={navigateTo}
                 holdings={holdings}
               />
             </Suspense>
@@ -744,6 +794,13 @@ export function renderAppWorkspaceRoutes(props: AppWorkspaceRoutesProps) {
             </Suspense>
           </WorkspaceErrorBoundary>
         </div>
+      )}
+      {view === "backtest" && backtestCenterMode === "leaderboard" && (
+        <WorkspaceErrorBoundary key="leaderboard" label="策略实测榜" onReturnHome={() => navigateTo("signals")}>
+          <Suspense fallback={<LoadingState />}>
+            <StrategyLeaderboardView onBack={() => setBacktestCenterMode("single")} backLabel="返回单股回测" />
+          </Suspense>
+        </WorkspaceErrorBoundary>
       )}
       {view === "backtest" && (
         <div hidden={backtestCenterMode !== "single"}>
@@ -780,6 +837,7 @@ export function renderAppWorkspaceRoutes(props: AppWorkspaceRoutesProps) {
                 evaluateBacktestExecutionReadiness={evaluateBacktestExecutionReadiness}
                 buildBacktestExecutionPlan={buildBacktestExecutionPlan}
                 onOpenPortfolio={() => setBacktestCenterMode("portfolio")}
+                onOpenLeaderboard={openLeaderboard}
               />
             </Suspense>
           </WorkspaceErrorBoundary>

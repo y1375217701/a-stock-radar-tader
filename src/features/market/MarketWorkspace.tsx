@@ -1,4 +1,5 @@
 import { marketCapitalization } from "../../domain/marketCapitalization";
+import { inferAssetType } from "../../domain/securityIdentifiers";
 import type { BoardStock } from "../../domain/consecutiveBoardGroups";
 import LimitUpPool from "../dashboard/LimitUpPool";
 import type { LimitUpStock } from "../dashboard/limitUpPoolModel";
@@ -46,6 +47,7 @@ import { averageAt, calculateBollingerBands, calculatePriceMovingAverages } from
 import TimeShareChart from "./TimeShareChart";
 import QuickNote from "../notes/QuickNote";
 import { userErrorText } from "../../userErrorText";
+import LimitSealPanel from "../dashboard/LimitSealPanel";
 
 function MiniBar({ label, value }: { label: string; value: number }) {
   return <div className="mini-bar"><span>{label}<b>{value}</b></span><i><em style={{ width: `${value}%` }} /></i></div>;
@@ -201,6 +203,7 @@ export function Dashboard({
   const [quickPlanTarget, setQuickPlanTarget] = useState<QuickPlanTarget | null>(null);
   const [plannedCodes] = usePlannedCodes();
   const agentTriggerRef = useRef<HTMLButtonElement>(null);
+  const agentDrawerRef = useRef<HTMLElement>(null);
   useEffect(() => {
     setQuickTradeOpen(false);
     setMonitorEditorOpen(false);
@@ -217,14 +220,46 @@ export function Dashboard({
   }, [analysisTarget]);
   useEffect(() => {
     if (!agentDrawerOpen || typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
+    const focusableSelector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const focusDrawer = () => {
+      const drawer = agentDrawerRef.current;
+      if (!drawer) return;
+      const first = drawer.querySelector<HTMLElement>(focusableSelector);
+      (first || drawer).focus({ preventScroll: true });
+    };
+    const raf = typeof window.requestAnimationFrame === "function" ? window.requestAnimationFrame(focusDrawer) : (focusDrawer(), 0);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setAgentDrawerOpen(false);
         agentTriggerRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const drawer = agentDrawerRef.current;
+      if (!drawer) return;
+      const focusables = Array.from(drawer.querySelectorAll<HTMLElement>(focusableSelector))
+        .filter(el => el.offsetParent !== null || el === document.activeElement);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawer.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (active === first || !active || !drawer.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !active || !drawer.contains(active)) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      if (raf && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(raf);
       if (typeof window.removeEventListener === "function") {
         window.removeEventListener("keydown", onKeyDown);
       }
@@ -913,7 +948,7 @@ export function Dashboard({
             <AiStockReviewPanel security={{ code: activeCode, name: activeName, assetType: security.assetType }} agentContext={agentContext} />
 
             {agentDrawerOpen && canOpenAgent() && (
-              <aside id="mw-agent-drawer" className="panel mw-agent-drawer" role="dialog" aria-label="个股侧边 AI 问股">
+              <aside id="mw-agent-drawer" ref={agentDrawerRef} tabIndex={-1} className="panel mw-agent-drawer" role="dialog" aria-label="个股侧边 AI 问股">
                 <header className="mw-agent-drawer-head">
                   <div>
                     <MessagesSquare size={15} />
@@ -1004,6 +1039,9 @@ export function Dashboard({
           )}
         </div>
       </section>
+
+      {/* 涨停（或炸板、跌停）时显示实时封单与五档盘口；未涨停的股票不占位置。 */}
+      {!assetLabel ? <LimitSealPanel code={String(quote.code || security.code || "")} /> : null}
 
       <section className="signal-grid">
         {assetLabel ? (
@@ -1217,7 +1255,7 @@ export function Dashboard({
                   ? `日内连续亏损过载，已触发降仓停手（${paperSummary.lossStreakConsecutive || 0}笔）`
                   : paperSummary.lossStreakConsecutive > 0
                   ? `日内连续亏损 ${paperSummary.lossStreakConsecutive} 笔，减仓系数 ${Math.round((paperSummary.lossStreakMultiplier || 1) * 100)}%`
-                  : `可用仓位 ${paperCurrentPositions.length} / ${settings.maxOpenPositions}`}
+                  : `可用仓位 ${paperSummary.normalized.openPositions.length} / ${settings.maxOpenPositions}`}
               </small>
             </div>
           </div>
@@ -1324,7 +1362,7 @@ export function Dashboard({
               {paperSummary.normalized.openPositions.map((position: PaperPosition) => (
                 <div className="tr" key={position.id}>
                   <span className="stock-cell">
-                    <button className="table-action" onClick={() => onOpen({ code: position.code, name: position.name, secid: "" } as Security)}> {position.code}</button>
+                    <button className="table-action" onClick={() => onOpen({ code: position.code, name: position.name, secid: "", assetType: inferAssetType(position.code) } as Security)}> {position.code}</button>
                     <small>{position.name}</small>{position.settlementBlockedReason && <small className="paper-settlement-warning">{position.settlementBlockedReason}</small>}
                   </span>
                   <span>{`${position.shares} 股 · 入场 ${fmt(position.entryPrice)}元`}</span>
@@ -1336,7 +1374,7 @@ export function Dashboard({
                   <span>
                     {`最新 ${fmtMoney(position.latestPrice)}`}
                     <br />
-                    {`未实 ${fmt(position.latestPrice * position.shares - position.entryPrice * position.shares)}元`}
+                    {`未实 ${fmt(position.latestPrice * position.shares - position.entryPrice * position.shares - (Number(position.entryFee) || 0))}元`}
                   </span>
                   <span>
                     <button className="table-action" onClick={() => closePaperTradeForCode?.(position.code, "MANUAL")}>平仓</button>
@@ -1417,17 +1455,28 @@ export function Dashboard({
 
         <div className="panel news-panel">
           <PanelTitle title="最新公告" subtitle="信息驱动 · 原始披露" icon={Newspaper} badge={`${announcements.length} 条`} />
-          {announcements.slice(0, 4).map((item) => (
-            <button
-              className="news-item"
-              key={String(item.art_code || item.title || "")}
-              onClick={() => window.stockApi.openExternal(`https://data.eastmoney.com/notices/detail/${quote.code}/${item.art_code}.html`)}
-            >
-              <span className={`news-score ${item.direction}`}>{item.score}</span>
-              <span className="news-copy"><b>{item.title}</b><small>{item.category} · {item.display_time?.slice(0, 16)}</small></span>
-              <ExternalLink size={15} />
-            </button>
-          ))}
+          {announcements.slice(0, 4).map((item) => {
+            const artCode = String(item.art_code || "").trim();
+            const canOpen = Boolean(quote.code && artCode);
+            return (
+              <button
+                type="button"
+                className="news-item"
+                key={String(item.art_code || item.title || "")}
+                disabled={!canOpen}
+                onClick={() => {
+                  if (!canOpen) return;
+                  void Promise.resolve(
+                    window.stockApi?.openExternal?.(`https://data.eastmoney.com/notices/detail/${quote.code}/${artCode}.html`)
+                  ).catch(() => {});
+                }}
+              >
+                <span className={`news-score ${item.direction}`}>{item.score}</span>
+                <span className="news-copy"><b>{item.title}</b><small>{item.category} · {item.display_time?.slice(0, 16)}</small></span>
+                <ExternalLink size={15} />
+              </button>
+            );
+          })}
           {!announcements.length && <EmptyInline text="暂无公告" />}
         </div>
       </section>
@@ -2334,11 +2383,14 @@ function PriceChart({
 
 const MemoizedPriceChart = memo(PriceChart);
 
-function ema(values: number[], period: number) {
+export function ema(values: number[], period: number): number[] {
   const multiplier = 2 / (period + 1);
-  return values.map((value, index, result) =>
-    index === 0 ? value : value * multiplier + (result[index - 1] ?? value) * (1 - multiplier)
-  );
+  const out: number[] = [];
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index]!;
+    out.push(index === 0 ? value : value * multiplier + out[index - 1]! * (1 - multiplier));
+  }
+  return out;
 }
 
 /** RSI：与原实现同口径（最近 period 个涨跌的简单平均），用前缀和做到 O(n)。 */

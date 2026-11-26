@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { ClipboardPlus, X } from "lucide-react";
 import { addToCockpit, emitAppToast, COCKPIT_TOAST_ACTION } from "../features/cockpit/cockpitAdd";
-import { inferSecid } from "../domain/securityIdentifiers";
+import { useReportHsgtOverlay } from "../features/hsgt/overlayContext";
+import { inferAssetType, inferSecid } from "../domain/securityIdentifiers";
 import {
   TREND_PLAN_STORAGE_KEY,
   readTrendPlans,
@@ -62,6 +63,7 @@ export type QuickPlanTarget = {
   code: string;
   name: string;
   secid?: string | undefined;
+  assetType?: Security["assetType"] | undefined;
   referencePrice?: number | null | undefined;
   atr?: number | null | undefined;
   asOf?: string | undefined;
@@ -164,7 +166,7 @@ export function QuickPlanDialogContent({
       code: target.code,
       name: target.name,
       secid: target.secid || inferSecid(target.code),
-      assetType: "stock"
+      assetType: target.assetType || inferAssetType(target.code)
     };
     void window.stockApi.getQuoteSnapshot(sec).then(snap => {
       if (!active) return;
@@ -178,7 +180,7 @@ export function QuickPlanDialogContent({
       setTargetPrice(prev => prev || next.targetPrice);
     }).catch(() => undefined);
     return () => { active = false; };
-  }, [fetchedRef, target.atr, target.code, target.name, target.secid]);
+  }, [fetchedRef, target.assetType, target.atr, target.code, target.name, target.secid]);
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -247,7 +249,11 @@ export function QuickPlanDialogContent({
       const riskPct = Math.max(0.5, round2(((high - stop) / high) * 100));
       const updatedPlans: SavedTrendPlan[] = read.plans.map(plan => {
         if (plan.id !== res.plan.id) return plan;
-        const existingFields = plan.reviewDraft?.fields || {};
+        const mergedFields: Record<string, string> = { ...(plan.reviewDraft?.fields || {}) };
+        if (Number.isFinite(take)) mergedFields.targetPrice = take.toFixed(2);
+        else delete mergedFields.targetPrice;
+        if (trimmedNote) mergedFields.note = trimmedNote;
+        else delete mergedFields.note;
         const existingChecks = plan.reviewDraft?.checks || {};
         return {
           ...plan,
@@ -271,16 +277,17 @@ export function QuickPlanDialogContent({
             }
           },
           reviewDraft: {
-            fields: {
-              ...existingFields,
-              ...(Number.isFinite(take) ? { targetPrice: take.toFixed(2) } : {}),
-              ...(trimmedNote ? { note: trimmedNote } : {})
-            },
+            fields: mergedFields,
             checks: existingChecks
           }
         };
       });
-      writeTrendPlans(window.localStorage, updatedPlans);
+      if (!writeTrendPlans(window.localStorage, updatedPlans)) {
+        const msg = "计划参数保存失败，请检查本机存储空间后重试";
+        setFormError(msg);
+        onError?.(msg);
+        return;
+      }
     }
 
     const message = res.created
@@ -310,13 +317,14 @@ export function QuickPlanDialogContent({
     <dialog
       ref={dialogRef}
       className="quick-plan-dialog"
+      data-overlay="open"
       aria-labelledby={titleId}
       style={{
         padding: 0,
-        border: "1px solid var(--border, rgba(148, 163, 184, 0.28))",
+        border: "1px solid var(--line-2)",
         borderRadius: 12,
-        background: "var(--surface, var(--panel-bg, #161b26))",
-        color: "var(--text, inherit)",
+        background: "var(--surface-1)",
+        color: "var(--ink-1)",
         width: "min(460px, 92vw)",
         maxWidth: "92vw",
         boxShadow: "0 18px 48px rgba(0, 0, 0, 0.35)"
@@ -448,30 +456,40 @@ function OneClickCockpitAdd({ target, onClose, onSaved, onError, onNeedDialog }:
   onError?: QuickPlanModalProps["onError"];
   onNeedDialog: () => void;
 }) {
-  const started = useRef(false);
+  const callbacksRef = useRef({ onClose, onSaved, onError, onNeedDialog });
+  callbacksRef.current = { onClose, onSaved, onError, onNeedDialog };
   useEffect(() => {
-    if (started.current) return;
-    started.current = true;
     if (typeof window === "undefined" || !window.localStorage) {
-      onError?.("当前环境不支持本地存储");
-      onClose();
-      return;
+      callbacksRef.current.onError?.("当前环境不支持本地存储");
+      callbacksRef.current.onClose();
+      return undefined;
     }
-    void addToCockpit(window.localStorage, target, target.source || "手动加入").then(result => {
-      if (result.ok) {
-        emitAppToast(result.message, COCKPIT_TOAST_ACTION);
-        onSaved?.({ code: target.code, name: target.name, created: result.created, message: result.message });
-        onClose();
-        return;
-      }
-      onError?.(result.message);
-      onNeedDialog();
-    });
-  }, [onClose, onError, onNeedDialog, onSaved, target]);
+    let cancelled = false;
+    void addToCockpit(window.localStorage, target, target.source || "手动加入")
+      .then(result => {
+        if (cancelled) return;
+        if (result.ok) {
+          emitAppToast(result.message, COCKPIT_TOAST_ACTION);
+          callbacksRef.current.onSaved?.({ code: target.code, name: target.name, created: result.created, message: result.message });
+          callbacksRef.current.onClose();
+          return;
+        }
+        callbacksRef.current.onError?.(result.message);
+        callbacksRef.current.onNeedDialog();
+      })
+      .catch(() => {
+        if (cancelled) return null;
+        callbacksRef.current.onError?.("加入驾驶舱失败，请手动确认参数");
+        callbacksRef.current.onNeedDialog();
+        return null;
+      });
+    return () => { cancelled = true; };
+  }, [target]);
   return null;
 }
 
 function QuickPlanFlow({ target, onClose, onSaved, onError }: QuickPlanModalProps & { target: QuickPlanTarget }) {
+  useReportHsgtOverlay(Boolean(target));
   const [dialog, setDialog] = useState(() => readActivePlan(target.code) !== null);
   const openDialog = useRef(() => setDialog(true)).current;
   if (!dialog) return <OneClickCockpitAdd target={target} onClose={onClose} onSaved={onSaved} onError={onError} onNeedDialog={openDialog} />;

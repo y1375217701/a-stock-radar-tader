@@ -329,15 +329,16 @@ export function appendHoldingTradeRecord(
   return next;
 }
 
-export function clearHoldingTrades(storage: Pick<Storage, "setItem"> | null = defaultTradeStorage()): void {
-  if (!storage) return;
+export function clearHoldingTrades(storage: Pick<Storage, "setItem"> | null = defaultTradeStorage()): boolean {
+  if (!storage) return false;
   try {
     storage.setItem(HOLDING_TRADES_STORAGE_KEY, JSON.stringify({ records: [], archived: EMPTY_ARCHIVE }));
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
       window.dispatchEvent(new CustomEvent("a-stock-radar:holding-trades-updated"));
     }
+    return true;
   } catch {
-    // ignore storage errors
+    return false;
   }
 }
 
@@ -812,7 +813,9 @@ export function mergeImportedHoldings(
     const sellableShares =
       typeof row.availableShares === "number" && Number.isSafeInteger(row.availableShares) && row.availableShares >= 0
         ? row.availableShares
-        : prev?.sellableShares;
+        : prev?.sellableShares !== undefined
+          ? Math.min(row.shares, prev.sellableShares)
+          : undefined;
     const merged: HoldingItemWithSellable = {
       ...meta,
       ...(prev || {}),

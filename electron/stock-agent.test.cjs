@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createStockAgentTools, toolCatalogText } = require("./stock-agent-tools.cjs");
-const { createStockAgentService, runAgentTurn, validateFinal, fitJson, systemPrompt, sanitizeUserContext, MAX_TOOL_ROUNDS, PREFETCH_TOOLS } = require("./stock-agent.cjs");
+const { createStockAgentService, runAgentTurn, validateFinal, fitJson, systemPrompt, sanitizeUserContext, MAX_TOOL_ROUNDS, PREFETCH_TOOLS, MAX_ACTIVE_RUNS } = require("./stock-agent.cjs");
 
 const clock = { text: "2026-11-06 10:49 星期五", session: "盘中（上午）" };
 const profile = { code: "600519", name: "贵州茅台", industry: "白酒", asOfDate: "2026-11-05", bars: 120, latest: 1500, changePct: 1.2, return5: 2, return20: -3, return60: 5,
@@ -554,20 +554,20 @@ test("tool deadlines abort sources and cancelled tools cannot start new source w
   await timed.drained;
 });
 
-test("cancelled turns retain both admission slots until their source work drains", async () => {
+test("cancelled turns retain every admission slot until their source work drains", async () => {
   const gates = [], signals = [];
   const tools = createStockAgentTools({ timeShare: (_security, options) => { const gate = deferred(); gates.push(gate); signals.push(options?.signal); return gate.promise; } });
   let number = 0;
   const service = auditService({ tools, chat: async () => ({ calls: [{ tool: "intraday", args: { code: `60000${++number}` } }] }) });
   try {
-    for (let index = 0; index < 2; index++) {
+    for (let index = 0; index < MAX_ACTIVE_RUNS; index++) {
       const started = service.start({ message: "lookup" });
       await until(() => gates.length === index + 1);
       service.cancel(started.runId);
       await until(() => service.poll(started.runId).status === "cancelled");
     }
     assert.throws(() => service.start({ message: "third" }), error => error.code === "AGENT_BUSY");
-    assert.equal(gates.length, 2);
+    assert.equal(gates.length, MAX_ACTIVE_RUNS);
     assert.ok(signals.every(signal => signal?.aborted));
   } finally { for (const gate of gates) gate.resolve({ rows: [] }); await service.shutdown(); }
 });
@@ -1044,4 +1044,54 @@ test("Phase 3B/C: allowPersonalContext=false blocks personal tools & userContext
   assert.equal(JSON.stringify(capturedMessages[0]).includes("userContext"), false, "must omit userContext when disabled");
   const summary = service.state().conversations.find(item => item.id === started.conversationId);
   assert.match(summary.preview || "", /量价结构/);
+});
+
+test("M-9: runAgentTurn trims cumulative history and prior tool rounds to stay within context budget on every LLM call", async () => {
+  const seenMessageLengths = [];
+  const longHistory = Array.from({ length: 12 }, (_, idx) => ({
+    role: idx % 2 === 0 ? "user" : "assistant",
+    content: `历史对话轮次${idx}：` + "分析内容".repeat(300)
+  }));
+  const bigToolOutput = "详细行情数据".repeat(900);
+  const tools = {
+    catalog: [{ id: "kline", name: "K线" }, { id: "news", name: "资讯" }, { id: "sector", name: "板块" }],
+    runTool: async (tool, args) => ({
+      tool,
+      name: tool,
+      args,
+      ok: true,
+      summary: `${tool} 摘要正常`,
+      data: { payload: bigToolOutput }
+    })
+  };
+  let callIndex = 0;
+  const ai = {
+    model: () => "budget-test-model",
+    chat: async ({ system, messages }) => {
+      const msgChars = messages.reduce((sum, m) => sum + String(m.content || "").length, 0);
+      seenMessageLengths.push({ total: system.length + msgChars, msgChars, count: messages.length, last: messages.at(-1)?.content || "" });
+      callIndex += 1;
+      if (callIndex === 1) return { thought: "查K线", calls: [{ tool: "kline", args: { code: "600519", days: 30 } }] };
+      if (callIndex === 2) return { thought: "查资讯", calls: [{ tool: "news", args: { code: "600519" } }] };
+      if (callIndex === 3) return { thought: "查板块", calls: [{ tool: "sector", args: { code: "600519" } }] };
+      return { thought: "总结", final: { answer: "已完成多轮分析", stance: "中性", confidence: "中", followUps: ["继续跟踪量能？"] } };
+    }
+  };
+  const budget = 14000;
+  const res = await runAgentTurn({
+    ai,
+    tools,
+    history: longHistory,
+    question: "请结合多轮工具结果给出贵州茅台的综合判断",
+    focus: { code: "600519", name: "贵州茅台", assetType: "stock" },
+    prefetch: false,
+    clock,
+    maxContextChars: budget
+  });
+  assert.equal(res.answer, "已完成多轮分析");
+  assert.equal(seenMessageLengths.length, 4);
+  for (const snapshot of seenMessageLengths) {
+    assert.ok(snapshot.msgChars <= Math.max(4000, budget - 2000), `cumulative messages (${snapshot.msgChars}) exceeded budget`);
+  }
+  assert.match(seenMessageLengths[3].last, /sector/, "latest tool round must be preserved");
 });
